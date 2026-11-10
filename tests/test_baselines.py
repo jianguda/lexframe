@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from conftest import L, TEXT, TEXTS, kl_of, tokenizer, top_of
+from conftest import L, TEXT, TEXTS, hf_model, kl_of, tokenizer, top_of
 from lexframe import baselines as B
 
 T = len(TEXT.split())
@@ -23,18 +23,35 @@ def test_logit_lens(frame):
     assert s.lens == "logit" and labels.shape == (L + 1, T, 3)
     assert np.array_equal(labels[2], np.vectorize(lambda i: TOK.decode([int(i)]))(want.indices.cpu().numpy()))
     assert np.allclose(probs[2], want.values.exp().cpu().numpy(), atol=1e-6)
-    assert np.allclose(kl_of(s)[L], 0, atol=1e-5) and np.array_equal(labels[L], top_of(frame.state(TEXT)[L], 3)[0])
-    out = frame.state(TEXT)[L]
+    assert np.allclose(kl_of(s)[L], 0, atol=1e-5) and np.array_equal(labels[L], top_of(frame._states(TEXT)[L], 3)[0])
+    out = frame._states(TEXT)[L]
     assert torch.allclose(lens.state(TEXT)[L].logits([PARIS, LONDON]), out.logits([PARIS, LONDON]), atol=1e-5)
     assert torch.allclose(lens.state(TEXT)[L].gradient([PARIS]), out.gradient([PARIS]), atol=1e-5)
+    assert s.logits([]).shape == (L+1, T, 0)
+    assert s.gradient([]).shape == (L+1, T, 0, frame._m.hidden_dim)
     r = s.gradient([PARIS, LONDON])
     assert r.shape == (L + 1, T, 2, frame._m.hidden_dim) and torch.isfinite(r).all()
     assert not hasattr(s, "basis") and not hasattr(s, "steer")
 
 
-def test_jacobian_lens_matches_its_definition(frame, tmp_path):
-    """J_l is the gradient of the last block's output, summed over the target positions, with respect to x_l at a
-    source position, averaged over the source positions; here against finite differences on one short sequence."""
+@pytest.mark.parametrize('lens_type', [B.LogitLens, B.JacobianLens])
+def test_label_subsets_include_scaled_output_bias(lens_type):
+    model = hf_model('granite')
+    model.lm_head.bias = torch.nn.Parameter(torch.linspace(-1, 1, model.config.vocab_size))
+    lens = lens_type(model, tokenizer())
+    if isinstance(lens, B.JacobianLens):
+        lens.jacobian = torch.eye(model.config.hidden_size).repeat(L, 1, 1)
+    state = lens.state(TEXT)[:, -1]
+    labels = [PARIS, LONDON, PARIS]
+    torch.testing.assert_close(state.logits(labels), state.logits()[:, labels], atol=2e-6, rtol=2e-5)
+    before = state.gradient(labels)
+    with torch.no_grad():
+        model.lm_head.bias.add_(torch.linspace(0, 2, model.config.vocab_size))
+    torch.testing.assert_close(state.gradient(labels), before)
+
+
+def test_jacobian_lens_matches_its_definition(frame):
+    """Compare the Jacobian lens with finite differences."""
     m = frame._m
     ids = torch.tensor([[1] + [TOK.convert_tokens_to_ids(w) for w in TEXTS[0].split()[:19]]])
     valid = torch.arange(B.SKIP, ids.shape[1] - 1)

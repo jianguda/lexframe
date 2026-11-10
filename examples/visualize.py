@@ -1,8 +1,4 @@
-"""Plot what every layer of SmolLM3 reads about the Eiffel Tower: the top token at each position, the logits of the answer and the
-runner-up that each state carries by itself, and each layer's contribution to the answer (visualize.png); then follow the labels'
-semantic bases around the state at the last position through the layers (visualize_frame.png); last, split each layer's
-contribution into attention and MLP and steer the run, with the gradient's prediction next to the model's response
-(visualize_steering.png). Needs matplotlib."""
+"""Plot layer readings, basis angles, attribution, steering and lens comparisons."""
 
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
@@ -13,13 +9,14 @@ from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 import lexframe as lf
+from lexframe.baselines import JacobianLens, LogitLens
 
 name = "HuggingFaceTB/SmolLM3-3B"
 model = AutoModelForCausalLM.from_pretrained(name, device_map="cuda" if torch.cuda.is_available() else "cpu")
 tokenizer = AutoTokenizer.from_pretrained(name)
 texts = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train")["text"]
 
-frame = lf.LexFrame(model, tokenizer).init(texts)
+frame = lf.Frame(model, tokenizer).calibrate(texts)
 
 # tokens in any script: a CJK font, where one is installed, covers the characters the default font lacks
 cjk = sorted({f.name for f in font_manager.fontManager.ttflist if "CJK" in f.name}, key=lambda n: "SC" not in n)
@@ -29,7 +26,7 @@ sand = ListedColormap(plt.colormaps["YlOrBr"](np.linspace(0, 0.55, 256)))
 
 
 def label(token: str, quote: bool = True, width: int = 12) -> str:
-    """A label as printable text: escaped, shortened, and "#" where it decodes to nothing (e.g. padding rows)."""
+    """Format a token for a plot label."""
     text = repr(token)[1:-1]
     text = text[: width - 3] + "..." if len(text) > width else text
     text = text if quote or text.strip() else "_" * bool(text)  # a bare space would leave its cell blank
@@ -42,17 +39,19 @@ answer_id, rival_id = (tokenizer.encode(w, add_special_tokens=False)[0] for w in
 top_k = 3  # how many of the logits' top tokens to follow at every layer
 extra = [rival]  # further labels whose directions to follow
 
-state = frame.state(text)  # every layer and position
-carried = state.logits().float().softmax(-1).topk(top_k)  # what each state carries by itself, [layer, position, top_k]
+trace = frame.trace(text)
+traces = [trace.at(p) for p in range(len(tokenizer.encode(text, add_special_tokens=False)))]  # every layer and position
+carried = [item.logits().float().softmax(-1).topk(top_k) for item in traces]  # what each state carries by itself, [layer, top_k] per position
 ids_of = lambda t: np.vectorize(lambda i: tokenizer.decode([int(i)]), otypes=[object])(t.cpu().numpy())  # noqa: E731
-tokens, probs = ids_of(carried.indices), carried.values.cpu().numpy()
-last = state[:, -1]  # every layer at the last position
+tokens = ids_of(torch.stack([item.indices for item in carried], dim=1))
+probs = torch.stack([item.values for item in carried], dim=1).cpu().numpy()
+last = trace  # every layer at the last position
 logit0 = last.logits([answer, rival]).cpu().numpy()  # what each state carries of them: centred logits
-base0 = float(state[-1, -1].logits([answer])[0])
-attribution = np.array([[base0 - float(state[k, -1].ablate(part)[-1, -1].logits([answer])[0]) for part in ("all", "attention", "mlp")]
+base0 = float(trace[-1].logits([answer])[0])
+attribution = np.array([[base0 - float(trace[k].ablate(part)[-1].logits([answer])[0]) for part in ("all", "attention", "mlp")]
                         for k in range(1, frame.num_layers + 1)])  # [layer, 3]: removing each layer's whole write, attention, MLP
 contribution = attribution[:, 0]  # each layer's whole write: the change of the answer's logit when it is removed
-tops = tokens[:, -1, 0] == answer
+tops = carried[-1].indices[:, 0].cpu().numpy() == answer_id
 first = int(np.argmax(tops)) if tops.any() else -1  # the first layer where the answer tops the logits
 layers = range(frame.num_layers + 1)
 
@@ -60,7 +59,7 @@ fig, (ax1, ax2, ax3) = plt.subplots(
     1, 3, figsize=(18, 9), gridspec_kw={"width_ratios": [3, 1, 1]}, sharey=True, constrained_layout=True
 )
 
-# 1. The top token of the logits at every layer and position, shaded by its probability.
+# 1. Plot top tokens across layers and positions.
 image = ax1.imshow(probs[..., 0], aspect="auto", origin="lower", cmap=sand, vmin=0, vmax=1, alpha=0.8)
 for (layer, position), token in np.ndenumerate(tokens[..., 0]):
     ax1.text(position, layer, label(token, quote=False), ha="center", va="center", fontsize=6)
@@ -70,7 +69,7 @@ ax1.set_ylabel("layer (0 is the embedding, the last is the output)")
 ax1.set_title("top token of each layer's logits")
 fig.colorbar(image, ax=ax1, label="probability", location="left")
 
-# 2. The logits of the answer and the runner-up that each state carries at the last position.
+# 2. Plot answer and rival readings.
 ax2.plot(logit0[:, 0], layers, label=answer.strip())
 ax2.plot(logit0[:, 1], layers, label=rival.strip())
 if first >= 0:
@@ -79,7 +78,7 @@ ax2.set_xlabel("centred logit")
 ax2.set_title("answer and runner-up")
 ax2.legend()
 
-# 3. Each layer's contribution to the answer's logit at the last position (layer l writes the state of layer l + 1).
+# 3. Plot block attribution.
 ax3.barh([l + 1 for l in range(frame.num_layers)], contribution, color="tab:green")
 ax3.set_xlabel("contribution to the logit")
 ax3.set_title(f"who wrote {answer.strip()}")
@@ -87,9 +86,7 @@ ax3.set_title(f"who wrote {answer.strip()}")
 fig.savefig("visualize.png", dpi=150)
 print("saved visualize.png")
 
-# 4. Where the state at the last position sits among the labels' semantic bases, layer by layer: its cosine with each basis and
-# the logit it carries of that label. Followed are the bases of the input token at this position, where the state starts, of the
-# model's output, where it ends, of the extra labels, and at every layer the logits' top_k tokens.
+# 4. Follow label bases across layers.
 near = tokens[:, -1]  # [layer, top_k]
 start = tokenizer.decode(tokenizer.encode(text, add_special_tokens=False)[-1:])
 target = near[-1, 0]
@@ -140,22 +137,20 @@ for ax in (ax1, ax2):
 fig.savefig("visualize_frame.png", dpi=150)
 print("saved visualize_frame.png")
 
-# 5. Who wrote the answer, split into the attention and MLP sublayers of each layer, and what a steer does: move the run at the last
-# position at mid-depth or later from the answer toward the runner-up by a growing amount, then compare the change in their logits
-# that the gradients predict with the change in the model's output.
+# 5. Compare sublayer attribution and steering effects.
 attn, mlp = attribution[:, 1], attribution[:, 2]
 at = max(int(first), frame.num_layers // 2)
-c = state[at, -1]
-o = c.gradient([answer, rival])  # [label, hidden], the model's own
-base = state[-1, -1].logits([answer, rival])
+state = trace[at]
+o = state.gradient([answer, rival])  # [label, hidden], the model's own
+base = trace[-1].logits([answer, rival])
 sizes = np.linspace(0, 8, 17)
 predicted, actual, top = [], [], []
 for size in sizes:
-    moved = c.steer({answer: -size, rival: size})
-    predicted.append((o @ (moved[at, -1].vector - c.vector)).float().cpu().numpy())
-    out = moved[-1, -1].logits()  # the model's output after the move
+    moved = state.steer({answer: -size, rival: size})
+    predicted.append((o @ (moved[at].vector - state.vector)).float().cpu().numpy())
+    out = moved[-1].logits()  # the model's output after the move
     actual.append((out[[answer_id, rival_id]] - base).float().cpu().numpy())
-    top.append(tokenizer.decode([int(out.argmax())]))
+    top.append(int(out.argmax()))
 predicted, actual = np.stack(predicted), np.stack(actual)
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.5), layout="constrained")
@@ -170,12 +165,80 @@ ax1.legend()
 for i, (token, color) in enumerate([(answer, "tab:red"), (rival, "tab:blue")]):
     ax2.plot(sizes, actual[:, i], color=color, label=f"{token.strip()}, model")
     ax2.plot(sizes, predicted[:, i], color=color, linestyle="--", label=f"{token.strip()}, gradient")
-flips = [size for size, t in zip(sizes, top) if t != answer]
+flips = [size for size, t in zip(sizes, top) if t != answer_id]
 if flips:
-    ax2.axvspan(flips[0], sizes[-1], color="grey", alpha=0.15, label=f"model says {rival.strip()}")
+    ax2.axvspan(flips[0], sizes[-1], color="grey", alpha=0.15, label=f"after first non-{answer.strip()} prediction")
 ax2.set_xlabel(f"steer from {answer.strip()} toward {rival.strip()} at layer {at}")
 ax2.set_ylabel("change in centred logit")
 ax2.set_title("steering: what the gradient predicts and what the model does")
 ax2.legend(fontsize=8)
 fig.savefig("visualize_steering.png", dpi=150)
-print("saved visualize_steering.png", "top token by steer", dict(zip(sizes.round(1).tolist(), top)))
+print("saved visualize_steering.png", "top token by steer", {size: tokenizer.decode([i]) for size, i in zip(sizes.round(1).tolist(), top)})
+
+methods = {
+    "logit lens": LogitLens(model, tokenizer),
+    "Jacobian lens": JacobianLens(model, tokenizer).fit(texts[:1000], size=32),  # more sequences fit the lens better
+    "LexFrame": frame,
+}
+L = frame.num_layers
+
+
+def short_label(token: str, width: int = 6) -> str:
+    """Format a short token label."""
+    text = repr(token.lstrip(" ") or "_")[1:-1]
+    return text if len(text) <= width else text[: width - 1] + "."
+
+
+def logprobs_of(method, text, layers=slice(None)):
+    """Read layer and position log-probabilities."""
+    if isinstance(method, lf.Frame):
+        count = len(tokenizer.encode(text, add_special_tokens=False)) if isinstance(text, str) else text.shape[-1]
+        trace = method.trace(text)
+        logits = torch.stack([trace.at(p)[layers].logits() for p in range(count)], dim=1)
+    else:
+        logits = method.state(text)[layers].logits()
+    return logits.float().log_softmax(-1).cpu()
+
+
+# 6. Compare top tokens across layers and positions.
+rows = sorted(set(range(0, L + 1, 2)) | {L})
+words = [short_label(tokenizer.decode([i])) for i in tokenizer.encode(text, add_special_tokens=False)]
+fig, axes = plt.subplots(1, 3, figsize=(18, 8), sharey=True, layout="constrained")
+for ax, (title, method) in zip(axes, methods.items()):
+    if method is frame:
+        p = torch.stack([item.values[rows, 0] for item in carried], dim=1).cpu()
+        ids = torch.stack([item.indices[rows, 0] for item in carried], dim=1).cpu()
+    else:
+        p, ids = logprobs_of(method, text, rows).exp().max(-1)
+    probs = p.numpy()
+    image = ax.imshow(probs, aspect="auto", origin="lower", cmap=sand, vmin=0, vmax=1, alpha=0.8)
+    for (row, position), i in np.ndenumerate(ids.numpy()):
+        ax.text(position, row, short_label(tokenizer.decode([int(i)])), ha="center", va="center", fontsize=8)
+    ax.set_xticks(range(len(words)), words, rotation=45, ha="right")
+    ax.set_title(title)
+axes[0].set_yticks(range(len(rows)), rows)
+axes[0].set_ylabel("layer (0 is the embedding, the last is the output)")
+fig.colorbar(image, ax=axes, label="probability of the top token", shrink=0.6)
+fig.savefig("baselines_tokens.png", dpi=150)
+print("saved baselines_tokens.png")
+
+# 7. Compare divergence from the output.
+length, count = 64, 8  # tokens per sequence and sequences
+seqs = [torch.tensor(i[:length]) for i in (tokenizer.encode(t, add_special_tokens=False) for t in texts[:1000])]
+seqs = [s for s in seqs if len(s) == length][:count]
+
+fig, ax = plt.subplots(figsize=(7, 4.5), layout="constrained")
+for title, reader in methods.items():
+    def kl(s):  # [layer]: the divergence of each layer's logits from the output, averaged over the positions
+        lp = logprobs_of(reader, s)
+        return (lp[L].exp() * (lp[L] - lp[:L])).sum(-1).mean(-1).numpy()
+
+    divergence = np.mean([kl(s) for s in seqs], 0)  # the output itself has none
+    ax.plot(range(L), np.where(divergence > 1e-8, divergence, np.nan), label=title)
+ax.set_yscale("log")
+ax.set_xlabel("layer")
+ax.set_ylabel("divergence from the model's output (nats)")
+ax.xaxis.get_major_locator().set_params(integer=True)
+ax.legend(fontsize=8)
+fig.savefig("baselines_divergence.png", dpi=150)
+print("saved baselines_divergence.png")

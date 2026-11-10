@@ -1,10 +1,4 @@
-"""The statistics of the reading without context: what the expected transport needs, from two passes of the model over
-unlabelled text.
-
-Per layer: the typical attention output, a ridge regression of the attention output on its input, with the ridge chosen by the
-MacKay evidence fixed point (started from two-fold cross-validation); the statistics of its residuals, the mean residual
-per position bucket and the posterior-predictive residual covariance (the pooled covariance times n / (n - gamma), with gamma the
-effective number of parameters). Position 0 attends only to itself and is left out of the residuals."""
+"""Fit attention-write statistics from unlabelled text."""
 
 from __future__ import annotations
 
@@ -38,7 +32,7 @@ class _Moments:
         self.ma = torch.zeros_like(self.mu)
         self.tr = torch.zeros(L, folds, device=m.device)
 
-        # sequence i of the calibration falls in fold i % folds: a strided slice of each batch, so that no step waits for the device
+        # Strided folds avoid device synchronization.
         def cap(k, u, a):
             for f in range(folds):
                 s = (f - at[0]) % folds
@@ -100,9 +94,7 @@ def _merge(ms):
 
 
 class Calibration:
-    """Per layer k: the typical attention output (ubar, abar, the eigenvectors Q and eigenvalues lam of the input covariance, the
-    projected cross-covariance QA and the ridge rho), the residual statistics (the offsets off [bucket, hidden] and a square root
-    fac of the innovation covariance, fac fac^T = Sigma)."""
+    """Per-layer ridge regression and residual statistics for attention writes."""
 
     FIELDS = ("ubar", "abar", "Q", "lam", "QA", "rho", "off", "fac", "count")
 
@@ -194,8 +186,7 @@ def chunks(m: Model, texts: Iterable[str], length: int = LENGTH, batch: int = 8,
 
 
 def spread(m: Model, texts: list, size: int, length: int = LENGTH) -> list[torch.Tensor]:
-    """`size` blocks of `length` tokens, one starting at each of `size` evenly spaced texts (documents joined by EOS, as in
-    chunks()), in batches of about BATCH_TOKENS tokens; contiguous chunks when there are fewer texts than blocks."""
+    """Sample size token blocks across the texts and batch them."""
     texts = [t for t in texts if t and t.strip()]
     batch = max(1, BATCH_TOKENS // length)
     if len(texts) < size:
@@ -213,9 +204,7 @@ def spread(m: Model, texts: list, size: int, length: int = LENGTH) -> list[torch
 
 
 def evidence(lam, q, tr, n, rho):
-    """The MacKay evidence fixed point for the ridge of one layer's regression, in its eigen-coordinates: lam the eigenvalues of
-    the input scatter, q the squared projected cross-scatter, tr the trace of the output scatter, n the rows, rho the start.
-    Returns the ridge and gamma, the effective number of parameters."""
+    """Return the MacKay evidence ridge and effective parameter count."""
     rss = lambda r: tr - float((q * (2 / (lam + r) - lam / (lam + r) ** 2)).sum())
     r = rho
     for _ in range(ITERATIONS):
@@ -229,8 +218,7 @@ def evidence(lam, q, tr, n, rho):
 
 
 def _regroup(batches: list) -> list:
-    """The batches joined into groups of at most GROUP_TOKENS tokens of sequences of the same length (the statistics are sums over
-    positions)."""
+    """Group equal-length sequences within GROUP_TOKENS."""
     out, cur = [], []
     for b in batches:
         if cur and (cur[0].shape[1] != b.shape[1] or sum(x.numel() for x in cur) + b.numel() > GROUP_TOKENS):
@@ -244,8 +232,7 @@ def _regroup(batches: list) -> list:
 
 @torch.no_grad()
 def second_pass(m: Model, cal: Calibration, batches, gamma, store) -> tuple:
-    """The second pass over the calibration text: with the typical attention outputs of cal, the statistics of their residuals,
-    offsets [L, bucket, d], factors [L, d, d] and counts [bucket]."""
+    """Estimate residual offsets, covariance factors and position-bucket counts."""
     L, d, dev = m.n_layers, m.hidden_dim, m.device
     S = torch.zeros(L, d, d, device=dev)
     s = torch.zeros(L, NB, d, device=dev)

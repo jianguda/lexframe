@@ -1,118 +1,108 @@
 # Usage
 
-A frame is built on a loaded Hugging Face causal language model. `frame.state(text)` gives a **State**: the hidden states of the
-text at every layer and position. A State gives three quantities and moves the model's run:
-- `logits`: what each state carries in the model's vocabulary (calibrated once by `init`; at the output layer, the model's own);
-- `gradient`: how the model's output responds to a change of each state;
-- `basis`: the semantic bases, the geometric carrier of both: a state's projections on them are its logits, and their covectors
-  are the gradients;
-- `steer`, `ablate`, `+`, `-`: the moved run, a State like any other, whose output layer is the model's output after the move.
+`Frame` holds a loaded Hugging Face causal LM and its
+calibration. A `Trace` follows one token position across layers; a `State` selects one layer at that position.
 
-[MECHANISM.md](MECHANISM.md) gives the definitions and the computations.
+| Frame member | Result |
+|---|---|
+| `Frame(model, tokenizer=None)` | Wrap the loaded model; a tokenizer is required for text inputs and string labels |
+| `frame.config(...)` | Update calibration settings and return the Frame |
+| `frame.calibrate(texts)` | Calibrate on unlabelled strings or batches of token-ID tensors; return the Frame |
+| `frame.trace(text, position=-1)` | Run one string or token-ID sequence and follow the selected position |
+| `frame.num_layers` | Number of model blocks; this index is the final native state |
+
+Set the position once in `frame.trace`; negative indices count from the end. `trace[layer]` gives a State.
+`trace[slice]` or `trace[[indices]]` gives a Trace, with layers in increasing order and without duplicates.
+Indices address the current selection; layer 0 is the embedding. `trace.layers` and `trace.position` report the selected indices.
+`trace.at(position)` follows another token in the same run, retaining selected layers and previous interventions without another forward pass.
+All hidden vectors, including the final layer's, are before final normalization.
+
+| State member | Result |
+|---|---|
+| `layer`, `position` | Resolved layer and token position |
+| `vector` | Native hidden vector `[hidden]` |
+| `logits(labels=None)` | Centered calibrated logits `[label]`; the model's own centered output at the final layer |
+| `basis(labels=None)` | Native label basis vectors `[label, hidden]` |
+| `compose(coefficients)` | Combine `[..., vocabulary]` label weights into `[..., hidden]` vectors |
+| `project(hidden, labels=None)` | Read `[..., hidden]` vectors in this State's frame, returning `[..., label]` |
+| `gradient(labels)` | True centered-output-logit derivatives `[label, hidden]`, with context fixed |
+| `steer({label: change})` | Target changes in centered output logits; return a Trace |
+| `ablate(part="all", source=None)` | Remove a block, sublayer or source contribution; return a Trace |
+| `state + delta`, `state - delta` | Add or subtract a hidden-vector change and return a Trace |
+
+Trace exposes `vector`, `logits`, `gradient` and `basis` with a leading layer axis. Select one State for composition,
+projection or intervention. Labels are nonnegative token IDs or strings identifying one vocabulary entry; multi-token labels
+are refused. `None` selects the full vocabulary for readings, bases and projections; `gradient` requires explicit labels.
+An empty label list gives an empty label axis. The last axis contains labels: `logits().softmax(-1)` gives vocabulary probabilities;
+applying softmax to selected labels renormalizes over that subset.
+
+`basis` returns label vectors; `compose` combines them; `project` reads hidden vectors in the same State's frame.
+A label's vector is independent of which other labels are requested. `compose` accepts dense vocabulary weights or a sparse
+`{label: scalar}` mapping. `compose` and `project` keep the State fixed and preserve gradients with respect to their inputs.
+They support leading batch dimensions, so several hidden components can be read together. For a complete Trace,
+read the previous state and a block's write in the same frame:
 
 ```python
-import lexframe as lf
-
-frame = lf.LexFrame(model, tokenizer).init(texts)             # calibrate once on unlabelled texts
-text = "The Eiffel Tower is located in the city of"
-
-s = frame.state(text)                                          # every layer and position; index like an array
-s[16, -1].logits().softmax(-1).topk(5)                         # what layer 16's state at the last position carries
-s[-1, -1].logits().softmax(-1).topk(5)                         # at the output layer: the model's own prediction
-s[16, -1].gradient([" Paris", " London"])                      # how a change of the state moves each label's output logit
-b = s[16, -1].basis([" Paris", " London"])                     # the labels' semantic bases at the state
-
-moved = s[16, -1].steer({" Paris": -2, " London": 2})          # the run moved at layer 16: Paris loses two logits, London gains two
-moved[-1, -1].logits().softmax(-1).topk(5)                     # the model's output after the move
-cut = s[13, -1].ablate("attention")                            # the run without layer 12's attention write at the last position
-s[-1, -1].logits([" Paris"]) - cut[-1, -1].logits([" Paris"])  # what that write did to the prediction
-s[13, -1].ablate(source=6)                                     # the run with layer 12's attention not reading position 6 there
+state = trace[16]
+previous = trace[15].vector
+write = state.vector - previous
+contributions = state.project(torch.stack([previous, write]), labels)
+contributions.sum(0)  # state.logits(labels), up to rounding
 ```
 
-## LexFrame
+These are additive readings, not causal effects. A coefficient vector need not survive `project(compose(coefficients))`.
+Use true gradients for a first-order estimate and a moved run to measure the actual effect of removing that write:
 
-| Command | Returns |
-|---|---|
-| `LexFrame(model, tokenizer)` | a frame of a Hugging Face causal language model |
-| `frame.config(samples=64, size=1024, length=256, cache=..., progress=True)` | the frame with new settings (see below) |
-| `frame.init(texts)` | the frame, calibrated on unlabelled `texts` (strings, or batches of token ids as tensors, used as given) |
-| `frame.num_layers` | the number of layers; layer `num_layers` is the output |
-| `frame.state(text)` | the `State` of a text (a string or token ids) at every layer and position |
+```python
+delta = -write
+predicted = state.gradient(labels) @ delta
+moved = state + delta
+observed = moved[-1].logits(labels) - trace[-1].logits(labels)
+```
+
+Interventions return all layers at the same token position. Previous moves remain in effect, and another layer can be selected
+from the returned Trace for a further intervention. Other positions at the changed layer stay fixed; later causal states may change.
+For a move made from an already moved State, measure the difference against that run's final logits.
+
+`steer` requests changes in centered logits, not probabilities. It keeps the Euclidean state norm and minimizes KL change among
+untargeted output labels. The target tolerance is 2%; unreachable targets may stop short with a warning. Inspect the returned
+output to measure what was achieved. An empty or all-zero request leaves the run unchanged.
+
+At State layer `k`, `ablate()` removes block `k-1`'s write; layer 0 has no preceding block. `part` can be `all`, `attention` or `mlp`.
+`source` selects one source token's attention contribution and requires accessible attention weights and an `o_proj` output
+projection. Negative source indices count backward through the visible prefix, with `-1` selecting the current token.
+Source ablation is refused when those do not reconstruct the attention write, as with unsupported attention sinks.
+
+Configure calibration before calling `calibrate`:
 
 | Setting | Default | Effect |
 |---|---|---|
-| `samples` | 64 | integration points of `logits`: more is more accurate, at a proportional cost |
-| `size` | 1024 | calibration sequences |
-| `length` | 256 | tokens per calibration sequence |
-| `cache` | `$LEXFRAME_CACHE` or `~/.cache/lexframe` | the folder of calibrations; `None` for no cache |
-| `progress` | `True` | show the calibration's progress |
+| `samples` | 64 | Integration points for logits; more points improve accuracy at proportional cost |
+| `size` | 1024 | Calibration sequences |
+| `length` | 256 | Tokens per calibration sequence |
+| `cache` | `$LEXFRAME_CACHE` or `~/.cache/lexframe` | Calibration folder; `None` disables disk caching |
+| `progress` | True | Show calibration progress |
 
-## State
+Calibration samples blocks across the supplied texts, so pass a representative corpus. Positions beyond `length` use statistics
+from the last positions seen. Calibrations are cached and reused for matching model weights and data.
+Intermediate logits and bases require calibration; true gradients, interventions and final-layer readings/bases do not.
+After changing model weights, recalibrate and create new traces.
 
-Index a `State` like an array: `s[layer]` or `s[layer, position]`, with ints (which drop the axis), slices or lists of ints. Layers
-are selected in increasing order, each once. Results have the leading axes `[layer, position]` of the selection.
+Readings are deterministic at fixed settings. More selected layers and integration points increase reading cost;
+a full-vocabulary basis uses `4 × vocabulary × hidden` bytes per State for the result alone. Request selected labels or use
+`compose`/`project` when the full basis is unnecessary. Results are float32, but derivatives retain the model body's precision;
+equivalent basis, composition and projection calculations can differ more with bf16/float16 bodies. Use a float32 model when
+checking these identities closely. Basis operations require CPU or CUDA, final RMSNorm,
+LayerNorm or Identity, a full-column-rank centered output head, nonzero normalization gains, and nonzero state and reading.
+Final-logit softcapping is unsupported.
 
-| Member | Returns |
-|---|---|
-| `vector` | the selected hidden states, `[..., hidden]` |
-| `layers`, `positions` | the selected layers and positions |
-| `logits(labels=None)` | what the states carry: centred logits `[..., label]` (`None`: the whole vocabulary). At the output layer, the model's own centred logits |
-| `gradient(labels)` | the model's own gradient of each label's centred output logit with respect to the states, the context fixed, `[..., label, hidden]` |
-| `basis(labels)` | the labels' semantic bases at the states, `[..., label, hidden]` (`None`: the whole vocabulary): the state is the sum of the bases of the whole vocabulary weighted by its logits, and a move along a label's basis changes its output logit by the step, to first order |
-| `steer({label: change})` | the run moved at the selected positions of one layer so that each label's centred output logit changes by `change`, to a relative error of 2%: each state rotated at its norm, the output's distribution over the other labels changed least |
-| `ablate(part="all", source=None)` | the run without what the previous layer wrote at the selected positions of one layer (`part` `"attention"` or `"mlp"` for one sublayer), or, with a `source` position, with that layer run again without what its attention read from there |
-| `state + v`, `state - v` | the run with the selected states moved by `v` |
-
-A moved run is the model with the move added, and every member works on it at every layer. A further move, at any layer, keeps the
-earlier moves as the changes they made.
-
-Everything else follows from these members: probabilities, rankings and divergences from `logits`, and how well and how far a move
-went from the moved run:
+The optional lenses keep their own `[layer, position]` interface and return derivatives of lens readings:
 
 ```python
-moved = s[16, -1].steer({" Paris": -2, " London": 2})
-done = moved[-1, -1].logits([" Paris", " London"]) - s[-1, -1].logits([" Paris", " London"])  # the changes made
-size = (moved[16, -1].vector - s[16, -1].vector).norm() / s[16, -1].vector.norm()           # the move, relative to the state
+from lexframe.baselines import LogitLens, JacobianLens
+
+LogitLens(model, tokenizer).state(text)[:, -1].logits(labels)
+JacobianLens(model, tokenizer).fit(texts, size=100).state(text)[:, -1].logits(labels)
 ```
 
-## Notes
-
-**Labels and layers.** Labels are vocabulary entries, given as ids or as strings that encode to exactly one token, such as `" Paris"`;
-a string of several tokens is refused. Layers run from 0, the embedding, to `num_layers`, the output. `logits` start at layer 1;
-layer 0 is shown for diagnosis.
-
-**Calibration.** `logits` below the output layer, and so `basis`, need `init`; `gradient` and the moves do not.
-- `init` uses `size` sequences of `length` tokens, one from each of `size` evenly spaced texts, so pass the whole corpus (e.g. all
-  of WikiText-103's training split) rather than its first lines.
-- The position statistics cover the first `length` positions; later positions read with those of the last positions seen.
-- It takes two passes over the sequences and is cached under a fingerprint of the model and the calibration tokens.
-- It warns if the frame does not reproduce the model.
-
-**Logits.** A state's logits depend on the state and its position alone, and they are deterministic: the integration points are
-fixed. At position 0, which sees only itself, they are the model's output at every layer.
-
-**Bases.** A label's basis is the same whatever other labels are asked for. A move along one basis also moves the other labels'
-logits a little; to change some labels and spare the rest, use `steer`.
-
-**Steering.** `steer` leaves the other positions as they are. A change beyond the reach of a rotation stops short, with a warning
-that names the largest relative error.
-
-**Ablation by source.** `ablate` with a `source` needs the attention module's weights and an output projection `o_proj`. Where the
-attention output cannot be rebuilt from its weights and values (e.g. with attention sinks, whose weights do not sum to one), it is
-refused.
-
-**Cost.**
-- `logits` runs `samples` single-position columns through the remaining layers for each selected state. `logits()` of every
-  layer and position holds layers × positions × vocabulary floats: select layers, positions or labels to read less.
-- `gradient` is one backward pass through the remaining layers, all labels together.
-- `basis` takes the logits of the whole vocabulary, the Jacobian of the final normalisation's output (one backward pass per hidden
-  dimension) and one system of the hidden size per state, whatever the labels asked for; the whole vocabulary's bases of one state
-  are vocabulary × hidden floats.
-- `steer` takes, per linearisation, that Jacobian and the others' Fisher metric (one pass over the head), and per step one backward
-  pass for the gradients and one forward pass from the moved layer. The selected positions are solved one after another.
-- `ablate` runs the ablated layer once more on the run's states; it, `+` and `-` then run one forward pass from the moved layer.
-- A moved run keeps one `[positions, hidden]` change per moved layer.
-- The calibration holds three `[hidden, hidden]` tables per layer (about 0.6 GB for a 1B model, 6 GB for a 7B one), kept on the CPU
-  when large.
-- The model's layers run in the model's own precision (e.g. bfloat16); its final normalisation and head, and LexFrame's own
-  computations, run in float32.
+The Jacobian lens requires a separate fit and can be expensive. Install `pip install "lexframe[demo]"` for example dependencies.

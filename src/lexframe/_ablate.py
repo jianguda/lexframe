@@ -1,18 +1,16 @@
-"""Ablation with the full context: what a layer wrote at some positions removed (the whole write, its attention part or its MLP
-part), or the layer run again without what its attention read from one source position."""
+"""Remove block, sublayer or source-position writes with full context."""
 
 from __future__ import annotations
 
 import torch
 
-from ._model import _second, block, eager, innorm, own_attention
+from ._model import _index, _second, block, eager, innorm, own_attention
 from ._transport import attend, causal, mask
 
 
 @torch.no_grad()
 def sources(m, j, u, t, a):
-    """Layer j's attention write at position t split by source position, (C [position, hidden], w [position]) with C summing to
-    the write and w the head-averaged attention weights; None where the attention module does not allow the split."""
+    """Split an attention write by source; return contributions and mean attention weights, or None."""
     at = own_attention(m, j)
     o = getattr(at, "o_proj", None)
     if not isinstance(o, torch.nn.Linear):
@@ -26,7 +24,7 @@ def sources(m, j, u, t, a):
         with eager(m):
             r = at(hidden_states=h, position_embeddings=pe, attention_mask=causal(m, j, n, dev, dt))
             weights = r[1] if isinstance(r, tuple) and len(r) > 1 else None
-            # each position attending only to itself: the hook then captures every source's value vectors
+            # Self-attention exposes each source value to the hook.
             at(hidden_states=h, position_embeddings=pe, attention_mask=mask(n, False, None, dev, dt))
     finally:
         hook.remove()
@@ -49,8 +47,7 @@ def sources(m, j, u, t, a):
 
 @torch.no_grad()
 def _parts(m, h, k):
-    """Layer k run as the model runs it on the states h [1, T, d] of a run: its attention input u [T, d], its attention output a
-    [T, d], and the state between its two sublayers [1, T, d]."""
+    """Return the attention input, attention write and intermediate residual of block k."""
     u = innorm(m, k)(h)
     a = attend(m, k, u, u)
     mid = []
@@ -64,9 +61,7 @@ def _parts(m, h, k):
 
 @torch.no_grad()
 def ablate(m, xs, P, layer, part, source):
-    """The states of layer + 1 of the run xs (its states at every layer) after removing what the layer wrote at the positions P
-    (part "all", "attention" or "mlp"), or, with a source position, after the layer runs again at each of them without what its
-    attention read from that source, [1, T, d]."""
+    """Remove a block, sublayer or source-position write and propagate the result."""
     L = m.n_layers
     if not 0 <= layer < L:
         raise ValueError(f"layer must lie in 1..{L}")
@@ -74,6 +69,11 @@ def ablate(m, xs, P, layer, part, source):
         raise ValueError("part is 'all', 'attention' or 'mlp'")
     if source is not None and part != "all":
         raise ValueError("a source is removed from the layer's attention: give part='all' (the default) with source")
+    if source is not None:
+        source = _index(source)
+        for t in P:
+            if not -t - 1 <= source <= t:
+                raise ValueError(f"source must lie in {-t - 1}..{t}")
     h = xs[layer + 1].clone()
     if source is None and part == "all":
         h[0, P] = xs[layer][0, P]
@@ -84,14 +84,11 @@ def ablate(m, xs, P, layer, part, source):
         h[0, P] = (h[0, P].float() - written[0, P].float()).to(h.dtype)
         return h
     for t in P:
-        s = int(source) % (t + 1) if source < 0 else int(source)
-        if not 0 <= s <= t:
-            raise ValueError(f"source must be a position in 0..{t}")
+        s = source + t + 1 if source < 0 else source
         split = sources(m, layer, u, t, a[t])
         if split is None:
             raise ValueError("the attention of this model cannot be split by source position")
-        # the layer runs again with the source's share taken out of its attention output, so that whatever the layer does to
-        # that output before the residual (a norm, a scale) and its MLP respond as in the model
+        # Rerun the block so normalization and MLP respond to the ablation.
         at = (a[t] - split[0][s])[None]
         h[0, t] = block(m, layer, xs[layer][0, t][None], lambda q, s_: at.to(q.dtype))[0]
     return h

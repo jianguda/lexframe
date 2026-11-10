@@ -1,7 +1,7 @@
 """A toolkit for interpreting LM residual streams in their native semantics."""
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
-from ._frame import LexFrame
+from ._frame import Frame
 
-__all__ = ["LexFrame", "__version__"]
+__all__ = ["Frame", "__version__"]

@@ -1,5 +1,4 @@
-"""LexFrame: the hidden states of a text read in the model's own vocabulary, with their semantic bases, and the moves of the model's
-run (a State)."""
+"""Model reference Frame, one-position Trace and single-layer State."""
 
 from __future__ import annotations
 
@@ -11,11 +10,10 @@ from typing import Iterable, Mapping, Sequence
 import numpy as np
 import torch
 
-from . import _basis
 from . import _state as S
 from . import _ablate as AB
 from ._calibrate import Calibration, calibrate, spread
-from ._model import Model, forward, kl, label_id, logprobs, wrap
+from ._model import Model, _index, _tensor_key, forward, kl, label_id, logprobs, wrap
 from ._transport import innovations, points, read_expected, run
 
 Text = str | torch.Tensor
@@ -29,44 +27,21 @@ _DEFAULT = {"samples": 64, "size": 1024, "length": 256, "cache": "", "progress":
 def select(items: list, key) -> tuple[list, bool]:
     """Index a list like a NumPy axis: an int (which drops the axis), a slice, or a list of ints. Returns (items, dropped)."""
     if isinstance(key, (int, np.integer)) or (isinstance(key, torch.Tensor) and key.dim() == 0):
-        return [items[int(key)]], True
+        return [items[_index(key)]], True
     if isinstance(key, slice):
-        return items[key], False
-    return [items[int(i)] for i in key], False
+        return items[slice(*(_index(v) if v is not None else None for v in (key.start, key.stop, key.step)))], False
+    return [items[_index(i)] for i in key], False
 
 
-class State:
-    """The hidden states of a text, at every layer and position: what they carry, their semantic bases, and the moves that change
-    them. Returned by LexFrame.state(); index it like an array, s[layer] or s[layer, position] (ints, slices or lists; layer
-    num_layers is the output).
-
-    vector: the selected states, [layer, position, hidden], an axis dropped where it was indexed by an int.
-
-    logits(labels=None): what the states carry, centred logits [..., label] (default: the whole vocabulary), calibrated by
-    init(); at the output layer, the model's own.
-    gradient(labels): the model's own gradients of the labels' centred output logits with respect to the states, [..., label,
-    hidden], the context fixed (no calibration).
-    basis(labels): the labels' semantic bases at the states, [..., label, hidden] (labels None: the whole vocabulary, vocabulary x
-    hidden floats per state), the polar basis of the coefficients c(h) = log R(x) + z(h) - z(x): the state is the sum of the bases
-    of the whole vocabulary weighted by its logits, and a move along a label's basis changes the model's output logit of that
-    label by the step, to first order. Each label's basis is its own, whatever other labels are asked for.
-
-    Moves (each returns the State of the moved run, at every layer and position, whose output layer is the model's output after
-    the move):
-    steer({label: change}): the selected states of one layer rotated at their norms so that each label's centred output logit
-    changes by `change`, the output's distribution over the other labels changing least (a warning where a change is beyond reach).
-    ablate(part="all", source=None): the run without what the previous layer wrote at the selected positions (part "attention" or
-    "mlp" for one sublayer), or, with a source position, with that layer run again without what its attention read from there.
-    state + vector, state - vector: the selected states moved freely.
-    A moved run is the model with its moves added (each kept as the change it made to its layer's states): every member works on
-    it at every layer, and a further move, at any layer, keeps the earlier ones."""
+class _States:
+    """Internal batched states for the numerical kernels (layer and position axes)."""
 
     def __init__(self, frame, ids, xs, layers, positions, squeeze=(False, False), moves=None):
         self._frame, self._ids, self._xs = frame, ids, xs
         self._layers, self._positions, self._squeeze = layers, positions, squeeze
         self._moves = moves or {}  # {layer: [1, T, hidden]}: the changes the moves made, added again whenever the run is carried
 
-    def __getitem__(self, key) -> State:
+    def __getitem__(self, key) -> _States:
         keys = key if isinstance(key, tuple) else (key,)
         axes = [a for a in (0, 1) if not self._squeeze[a]]  # the axes still there: layer, position
         if len(keys) > len(axes):
@@ -79,7 +54,7 @@ class State:
             raise IndexError("the selection is empty")
         if any(b <= a for a, b in zip(sel[0], sel[0][1:])):
             raise IndexError("select layers in increasing order, each once")
-        return State(self._frame, self._ids, self._xs, sel[0], sel[1], tuple(squeeze), self._moves)
+        return _States(self._frame, self._ids, self._xs, sel[0], sel[1], tuple(squeeze), self._moves)
 
     @property
     def layers(self) -> list[int]:
@@ -97,28 +72,28 @@ class State:
     def logits(self, labels: Sequence[Label] | None = None) -> torch.Tensor:
         f = self._frame
         f._ready(calibrated=min(self._layers) < f.num_layers)
-        vs = None if labels is None else torch.tensor([label_id(f._m, t) for t in labels], device=f._m.device)
+        vs = None if labels is None else torch.tensor([label_id(f._m, t) for t in labels], device=f._m.device, dtype=torch.long)
         with torch.no_grad():
-            z, _ = S.expected(f, self._xs, self._layers, self._positions, vs)
+            z = S.expected(f, self._xs, self._layers, self._positions, vs)
         return self._shape(z)
 
     def gradient(self, labels: Sequence[Label]) -> torch.Tensor:
         f = self._frame
         f._ready(calibrated=False)
-        vs = torch.tensor([label_id(f._m, t) for t in labels], device=f._m.device)
+        vs = torch.tensor([label_id(f._m, t) for t in labels], device=f._m.device, dtype=torch.long)
         return self._shape(S.gradients(f, self._xs, self._layers, self._positions, vs, self._moves))
 
     def basis(self, labels: Sequence[Label] | None) -> torch.Tensor:
-        f = self._frame
-        f._ready(calibrated=min(self._layers) < f.num_layers)
-        vs = None if labels is None else torch.tensor([label_id(f._m, t) for t in labels], device=f._m.device)
-        return self._shape(_basis.bases(f, self._xs, self._layers, self._positions, vs, self._moves))
+        """Float32 rows of the native S.T; label selection preserves the full-vocabulary definition."""
+        from ._basis import bases
+        return bases(self, labels)
 
-    def steer(self, changes: Mapping[Label, float]) -> State:
+
+    def steer(self, changes: Mapping[Label, float]) -> _States:
         self._frame._ready(calibrated=False)
         return S.steer(self, changes, S.TOLERANCE)
 
-    def ablate(self, part: str = "all", source: int | None = None) -> State:
+    def ablate(self, part: str = "all", source: int | None = None) -> _States:
         if len(self._layers) != 1:
             raise ValueError("ablate one layer at a time")
         k = self._layers[0]
@@ -138,9 +113,8 @@ class State:
         return self._moved_by(other, -1)
 
     def __repr__(self) -> str:
-        return f"State(layers={self._layers}, positions={self._positions}, moved={bool(self._moves)})"
+        return f"_States(layers={self._layers}, positions={self._positions}, moved={bool(self._moves)})"
 
-    # ---- internals
 
     def _shape(self, a):
         """[layer, position, ...] with the axes indexed by an int dropped."""
@@ -150,18 +124,18 @@ class State:
             a = a[0]
         return a
 
-    def _run(self, xs, moves) -> State:
-        """The State of a moved run, at every layer and position."""
+    def _run(self, xs, moves) -> _States:
+        """Internal states of a moved run, at every layer and position."""
         L = self._frame.num_layers
-        return State(self._frame, self._ids, xs, list(range(L + 1)), list(range(self._ids.shape[1])), (False, False), moves)
+        return _States(self._frame, self._ids, xs, list(range(L + 1)), list(range(self._ids.shape[1])), (False, False), moves)
 
-    def _moved(self, deltas) -> State:
+    def _moved(self, deltas) -> _States:
         """The run after the new moves deltas {layer: [1, T, hidden]}, its earlier moves kept."""
         xs = S.propagate(self._frame._m, self._xs, deltas, self._moves)
         return self._run(xs, S.combine(self._moves, deltas))
 
-    def _moved_by(self, other, sign) -> State:
-        d = other.vector if isinstance(other, State) else torch.as_tensor(other)
+    def _moved_by(self, other, sign) -> _States:
+        d = other.vector if isinstance(other, _States) else torch.as_tensor(other)
         d = d.to(self._xs[0].device).float()
         shape = (len(self._layers), len(self._positions), self._xs[0].shape[-1])
         if self._squeeze[1]:
@@ -177,13 +151,98 @@ class State:
         return self._moved(deltas)
 
 
-class LexFrame:
-    """A frame of a Hugging Face causal language model. State.logits carries a hidden state through the remaining layers on its
-    own column, every attention write replaced by its expectation given the state plus a Gaussian innovation, averaged by
-    quasi-Monte Carlo (calibrated once by init()); State.gradient and the moves (steer, ablate, + and -) run the model's own
-    layers with the full context; State.basis is the geometric carrier of both.
+class _View:
+    """Shared readings; the batched numerical representation stays private."""
+    def __init__(self, selection):
+        self._selection = selection
 
-    config(...) sets the precision and the cost; init(texts) calibrates once; state(text) gives the states of a text."""
+    @property
+    def position(self):
+        """Resolved, zero-based token position."""
+        return self._selection._positions[0]
+
+    @property
+    def vector(self):
+        return self._selection.vector
+
+    def logits(self, labels=None):
+        """Centered calibrated readings; None selects the whole vocabulary."""
+        return self._selection.logits(labels)
+
+    def gradient(self, labels):
+        """True centered-output-logit derivatives, with the prefix fixed."""
+        return self._selection.gradient(labels)
+
+    def basis(self, labels=None):
+        """Native label basis vectors; None selects the whole vocabulary."""
+        return self._selection.basis(labels)
+
+
+class Trace(_View):
+    """One input position across selected layers. Index only by layer."""
+    @property
+    def layers(self):
+        return self._selection.layers
+
+    def __getitem__(self, layer):
+        if isinstance(layer, tuple):
+            raise TypeError('Trace indexes layers only; set position in Frame.trace()')
+        selected = self._selection[layer]
+        return State(selected) if selected._squeeze[0] else Trace(selected)
+
+    def at(self, position):
+        """Follow another token in the same run, retaining selected layers and moves."""
+        states = self._selection
+        position = range(states._ids.shape[1])[_index(position)]
+        return Trace(_States(states._frame, states._ids, states._xs, states._layers,
+                             [position], (False, True), states._moves))
+
+    def __repr__(self):
+        return f'Trace(layers={self.layers}, position={self.position})'
+
+
+class State(_View):
+    """One layer and token position, with its native basis and interventions."""
+    @property
+    def layer(self):
+        return self._selection._layers[0]
+
+    def compose(self, coefficients):
+        """Combine label weights into hidden vectors; compose(logits()) reconstructs vector."""
+        from ._basis import compose
+        return compose(self._selection, coefficients)
+
+    def project(self, hidden, labels=None):
+        """Read hidden vectors additively at this anchor; project(vector) recovers logits()."""
+        from ._basis import project
+        return project(self._selection, hidden, labels)
+
+    def _trace(self, moved):
+        return Trace(moved[:, self.position])
+
+    def steer(self, changes):
+        """Target output-logit changes; return a Trace at the same position."""
+        return self._trace(self._selection.steer(changes))
+
+    def ablate(self, part='all', source=None):
+        """Remove the preceding block's write; return a Trace at the same position."""
+        return self._trace(self._selection.ablate(part, source))
+
+    def __add__(self, other):
+        return self._trace(self._selection + (other.vector if isinstance(other, State) else other))
+
+    def __radd__(self, other):
+        return self + other
+
+    def __sub__(self, other):
+        return self._trace(self._selection - (other.vector if isinstance(other, State) else other))
+
+    def __repr__(self):
+        return f'State(layer={self.layer}, position={self.position})'
+
+
+class Frame:
+    """Model reference and calibration for readings, bases and interventions."""
 
     def __init__(self, model, tokenizer=None):
         self._m = model if isinstance(model, Model) else wrap(model, tokenizer)
@@ -200,15 +259,11 @@ class LexFrame:
         return self._m.n_layers
 
     def __repr__(self) -> str:
-        return f"LexFrame(model={type(self._m.hf).__name__}, layers={self._m.n_layers}, settings={self._settings})"
+        return f"Frame(model={type(self._m.hf).__name__}, layers={self._m.n_layers}, settings={self._settings})"
 
     def config(self, samples: int | None = None, size: int | None = None, length: int | None = None, cache=_UNSET,
-               progress: bool | None = None) -> LexFrame:  # fmt: skip
-        """The frame with new settings. samples: integration points of logits (64; more is more accurate, at a proportional
-        cost). size and length: the calibration's sequences and their
-        tokens (1024 of 256: positions beyond the length read with the statistics of the last positions seen). cache: the folder of
-        calibrations (default ~/.cache/lexframe or $LEXFRAME_CACHE), or None for no cache. progress: show the calibration's
-        progress (True)."""
+               progress: bool | None = None) -> Frame:  # fmt: skip
+        """Update settings before calibration; omitted values stay unchanged and cache=None disables disk caching."""
         if samples is not None:
             if not isinstance(samples, int) or samples < 1:
                 raise ValueError("samples must be a positive integer")
@@ -233,13 +288,11 @@ class LexFrame:
             folder = os.environ.get("LEXFRAME_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "lexframe")
         return folder
 
-    def init(self, texts: Iterable) -> LexFrame:
-        """Calibrate on unlabelled `texts`: `size` sequences of `length` tokens, one from each of `size` evenly spaced texts (or batches of
-        token ids as tensors, used as given); then check that the frame reproduces the model. The calibration is cached under a
-        fingerprint of the model and the calibration tokens."""
-        st = self._settings
+    def calibrate(self, texts: Iterable) -> Frame:
+        """Fit and cache reading statistics on unlabelled texts, then check model reproduction."""
+        settings = self._settings
         texts = _as_list(texts)
-        batches = texts if texts and isinstance(texts[0], torch.Tensor) else spread(self._m, texts, st["size"], st["length"])
+        batches = texts if texts and isinstance(texts[0], torch.Tensor) else spread(self._m, texts, settings["size"], settings["length"])
         folder = self._cache_folder()
         path = None if folder is None else os.path.join(folder, fingerprint(self._m, batches) + ".pt")
         cal = None
@@ -249,7 +302,7 @@ class LexFrame:
             except (ValueError, KeyError):  # a calibration made by another version is made again
                 cal = None
         if cal is None:
-            cal = calibrate(self._m, batches, progress=st["progress"])
+            cal = calibrate(self._m, batches, progress=settings["progress"])
             if path:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 cal.save(path)
@@ -261,14 +314,19 @@ class LexFrame:
         return self
 
     @torch.no_grad()
-    def state(self, text: Text) -> State:
-        """The hidden states of one text at every layer and position; index the State to select layers and positions."""
+    def _states(self, text: Text) -> _States:
+        """Capture every layer and position for the internal batched kernels."""
         ids = self._one(text)
         hL, xs, _ = forward(self._m, ids)
         L = self._m.n_layers
-        return State(self, ids, xs + [hL], list(range(L + 1)), list(range(ids.shape[1])))
+        return _States(self, ids, xs + [hL], list(range(L + 1)), list(range(ids.shape[1])))
 
-    # ---- checks and caches
+    def trace(self, text: Text, *, position: int = -1) -> Trace:
+        """Run the complete text; follow one token position (last by default)."""
+        position = _index(position)
+        states = self._states(text)
+        return Trace(states[:, position])
+
 
     @torch.no_grad()
     def _check(self, tol: float) -> dict:
@@ -286,7 +344,7 @@ class LexFrame:
         return result
 
     def _ready(self, calibrated: bool = True) -> None:
-        """Refresh the caches if the weights or the device changed; with calibrated=True, also require init()."""
+        """Refresh the caches if the weights or the device changed; with calibrated=True, also require calibrate()."""
         stamp = _stamp(self._m)
         old = getattr(self, "_stamp", None)
         if old is not None:
@@ -296,13 +354,12 @@ class LexFrame:
                 self.__dict__.pop("_wbar", None)
                 self._m.out.clear()
             if self.calibration is not None and stamp[0] != old[0]:
-                warnings.warn("the model's weights changed since init(): logits use the old calibration; call init() again")
-                stamp = (old[0], stamp[1], stamp[2])  # warn again until init() runs on the new weights
+                warnings.warn("the model's weights changed since calibrate(): logits use the old calibration; call calibrate() again")
+                stamp = (old[0], stamp[1], stamp[2])  # warn again until calibrate() runs on the new weights
         self._stamp = stamp
         if self.calibration is None:
             if calibrated:
-                raise RuntimeError("call init(texts) first: below the output, what a state carries (its logits, gradient and "
-                                   "bases) needs the calibration")  # fmt: skip
+                raise RuntimeError("call calibrate(texts) first: below the output, calibrated readings and value bases need calibration")
             return
         if self.calibration.ubar.device != self._m.device:
             self.calibration, self._xi = self.calibration.to(self._m.device), None
@@ -323,9 +380,11 @@ class LexFrame:
 
     def _head_mean(self) -> torch.Tensor:
         """The mean output-embedding row, in row blocks (no float32 copy of the head)."""
-        if getattr(self, "_wbar", None) is None:
+        key = _tensor_key(self._m.lm_head.weight)
+        if getattr(self, "_wbar", None) is None or getattr(self, '_wbar_key', None) != key:
             W, n = self._m.lm_head.weight, 1 << 14
             self._wbar = sum(W[i : i + n].float().sum(0) for i in range(0, W.shape[0], n)) / W.shape[0]
+            self._wbar_key = key
         return self._wbar
 
 
@@ -342,11 +401,10 @@ def _as_list(texts) -> list:
 
 
 def _stamp(m: Model) -> tuple:
-    """A cheap version stamp of the weights: (all parameters, the output head and final norm, the device). In-place updates
-    (optimiser steps, edits under no_grad) advance a tensor's version counter; reassigning a tensor changes its storage."""
+    """Track parameter identity, mutation versions and device for cache invalidation."""
 
     def key(ps):
-        return tuple((p.data_ptr(), p._version) for p in ps)
+        return tuple(_tensor_key(p) for p in ps)
 
     hf = m.hf if hasattr(m, "hf") else None
     params = list(hf.parameters()) if isinstance(hf, torch.nn.Module) else []
@@ -357,15 +415,14 @@ def _stamp(m: Model) -> tuple:
 FINGERPRINT_SAMPLES = 4096  # evenly spaced values of each parameter that the fingerprint hashes
 
 
-def fingerprint(m: Model, batches: list[torch.Tensor], params=None) -> str:
-    """A cache key: the model's configuration, each parameter's name, shape, dtype and an evenly spaced sample of its values (exact
-    bytes), and the tokens of the batches; params: only these named parameters (default all)."""
+def fingerprint(m: Model, batches: list[torch.Tensor]) -> str:
+    """Hash model configuration, sampled parameter bytes and calibration tokens."""
     from . import __version__
 
     h = hashlib.sha256(f"lexframe-{__version__}".encode())
     h.update(m.hf.config.to_json_string(use_diff=False).encode())
     with torch.no_grad():
-        for name, p in m.hf.named_parameters() if params is None else params:
+        for name, p in m.hf.named_parameters():
             flat = p.detach().reshape(-1)
             sample = flat[:: max(1, flat.numel() // FINGERPRINT_SAMPLES)][:FINGERPRINT_SAMPLES]
             h.update(f"{name}|{tuple(p.shape)}|{p.dtype}|".encode())

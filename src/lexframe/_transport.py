@@ -1,10 +1,4 @@
-"""The native transport: a state carried through the model's own remaining layers with the true context. Each position attends to
-the true states of its prefix and to its own key (or, jointly, to the carried states of its prefix: the model's own forward pass
-from moved states). The true states are read once per layer as keys and values (the Prefix), which every carried state attends to;
-the positions are independent columns, so only the requested ones are carried.
-
-The expected transport: a state carried through the remaining layers on its own column, every attention write replaced by its
-expectation given the state (calibrated) plus a Gaussian innovation, averaged by quasi-Monte Carlo: the reading without context."""
+"""Carry hidden states through actual or calibrated context."""
 
 from __future__ import annotations
 
@@ -32,8 +26,7 @@ def _additive(ok, dt):
 
 
 def mask(n, ref, w, dev, dt):
-    """Additive mask over [reference; query] (or only the query): query t sees reference positions s < t within the
-    window and its own key, and nothing else; the reference rows see a causal prefix so that no row is empty."""
+    """Mask queries to their causal reference prefix and own key, respecting the attention window."""
     q = torch.arange(n, device=dev)
     if ref:
         s = torch.arange(n, device=dev)
@@ -63,8 +56,7 @@ PREFIX_FLOATS = 1 << 25  # floats of the copied prefix keys and values of one pa
 
 
 def attend(m, k, uq, R=None):
-    """Layer k's own attention for the queries uq [A, n, d] (attention inputs), each over the reference states R
-    [A, n, d] of its prefix and its own key; with R None, over its own key alone."""
+    """Attend to the reference prefix and own key, or only the own key when R=None."""
     at = own_attention(m, k)
     A, n, d = uq.shape
     pe = m.position_embeddings(k, n, twice=R is not None)
@@ -79,9 +71,7 @@ def attend(m, k, uq, R=None):
 
 
 class Prefix:
-    """The context of the native transport: the true states xs [B, T, d] of every position as each layer's attention keys and values,
-    computed once per layer (the model's own key and value projections, position embeddings and norms) and shared by every carried
-    state that attends to them."""
+    """Cache model-generated prefix keys and values for each layer."""
 
     def __init__(self, m: Model, xs):
         self.m, self.xs, self.kv = m, xs, {}
@@ -101,8 +91,7 @@ class Prefix:
 
 
 def attend_prefix(m, k, uq, pre: Prefix, P=None):
-    """Layer k's own attention for the queries uq [A, n, d] (attention inputs) at the positions P (default all), each over the keys of
-    its prefix in pre and its own key; row r belongs to text r % B of the prefix's B texts."""
+    """Attend selected queries to cached prefix keys and their own keys."""
     at = own_attention(m, k)
     A, n, _ = uq.shape
     K, V = pre(k)
@@ -132,55 +121,42 @@ def attend_prefix(m, k, uq, pre: Prefix, P=None):
 
 
 def step(m, k, h, pre: Prefix | None = None, P=None):
-    """Layer k of the native transport on the states h [b, n, d]: with pre, each of the positions P (default all) attends to the true
-    states of its prefix and to its own key; without, every position attends to the carried states h of its prefix (the model's own
-    layer, all positions)."""
+    """Apply one block with fixed prefix context, or joint context when pre=None."""
     b, n, d = h.shape
     q = innorm(m, k)(h)
     a = (attend(m, k, q, q) if pre is None else attend_prefix(m, k, q, pre, P)).reshape(-1, d)
     return block(m, k, h.reshape(-1, d), lambda u, s: a[s : s + u.shape[0]].to(u.dtype)).view(b, n, d)
 
 
-def native(m, xs, LS, X=None, joint=False, P=None, pre=None):
-    """The states of the layers LS < L (or the moved states X, one per layer of LS) carried to the output, [len(LS), B, T, d]:
-    every layer as the model computes it, with each position attending to the true states of its prefix and to its own key (each
-    position on its own column), only the positions P if given ([len(LS), B, len(P), d]). joint=True carries all positions together,
-    each attending to the carried states of its prefix: the model's own forward pass from the moved states. Unmoved states
-    reproduce the model exactly either way."""
-    if joint and P is not None:
-        raise ValueError("the joint transport carries every position")
+def native(m, xs, LS, X=None, joint=False, pre=None):
+    """Carry selected layer states to the output with fixed prefix or joint context."""
     L = int(m.n_layers)
     B, Tn, d = xs[0].shape
     pre = None if joint else (Prefix(m, xs) if pre is None else pre)
-    cols = (lambda x: x) if P is None else (lambda x: x[:, P])
-    n_ = Tn if P is None else len(P)
-    rd = xs[0][:0, :, :n_].reshape(0, B, n_, d)
+    rd = xs[0].new_empty(0, B, Tn, d)
     for k in range(LS[0], L):
         if k in LS:
             x0 = xs[k] if X is None else X[LS.index(k)]
-            rd = torch.cat([rd, cols(x0)[None].to(xs[k].dtype)])
+            rd = torch.cat([rd, x0[None].to(xs[k].dtype)])
         n = rd.shape[0]
-        rd = step(m, k, rd.flatten(0, 1), pre, P).view(n, B, n_, d)
+        rd = step(m, k, rd.flatten(0, 1), pre).view(n, B, Tn, d)
     return rd
 
 
-def run(m, xs, LS, X=None, joint=False, chunk=8, P=None):
-    """The final states of the native transport of the layers LS, [len(LS), B, T, d] (layer L is the output itself), `chunk` layers
-    per pass, only the positions P if given; joint=True carries moved states X with each other, as the model's own forward pass does."""
+def run(m, xs, LS, X=None, joint=False, chunk=8):
+    """Batch native transport over layers."""
     L = m.n_layers
     inner = [l for l in LS if l < L]
     pre = None if joint else Prefix(m, xs)
     out = []
     for c in range(0, len(inner), chunk):
         Xc = None if X is None else X[c : c + chunk]
-        out.append(native(m, xs, inner[c : c + chunk], Xc, joint=joint, P=P, pre=pre))
+        out.append(native(m, xs, inner[c : c + chunk], Xc, joint=joint, pre=pre))
     if L in LS:
         x = xs[L] if X is None else X[len(inner)]
-        out.append((x if P is None else x[:, P])[None])
+        out.append(x[None])
     return torch.cat(out)
 
-
-# ---- the expected transport
 
 NB = 16  # position buckets: 0..7 one each, then doubling widths (8..15, 16..31, ...)
 SOBOL = 21201  # the largest dimension of torch's Sobol engine; further coordinates are pseudo-random
@@ -198,9 +174,7 @@ SEED = 0  # of the integration points
 
 
 def points(fac: torch.Tensor, M: int) -> torch.Tensor:
-    """Standard-normal integration points [M, layer, hidden]: scrambled Sobol on the coordinates of the largest eigenvalues of all
-    innovation covariances (fac[l] = V sqrt(lambda), so column j of layer l has eigenvalue |fac[l][:, j]|^2), the rest pseudo-random.
-    """
+    """Generate normal integration points using scrambled Sobol, with random overflow coordinates."""
     L, d, _ = fac.shape
     lam = torch.stack([(fac[l].float() ** 2).sum(0).cpu() for l in range(L)]).reshape(-1)
     order = torch.argsort(lam, descending=True)
@@ -220,9 +194,7 @@ SLAB = 1 << 26  # floats of one slice of the softmax over the vocabulary
 
 
 def expected_write(m, cal, l, rb, rm, first, some, eps):
-    """Layer l's attention write in the expected transport, for rows with position buckets rb, integration points rm and the
-    position-0 mask first (some: whether any row is at position 0), the rows repeating with period len(rb): the typical write plus
-    the offset and the innovation, or the exact attention at position 0."""
+    """Return the calibrated attention write, or exact self-attention at position zero."""
     dev = m.device
     rows = rb.shape[0]
     add = cal.off[l].to(dev)[rb] + eps[:, l][rm]
@@ -241,11 +213,8 @@ def expected_write(m, cal, l, rb, rm, first, some, eps):
     return fn
 
 
-def read_expected(m: Model, cal, X: dict, t: torch.Tensor, eps: torch.Tensor, tokens: torch.Tensor | None = None,
-                  center: bool = True):  # fmt: skip
-    """Readings with the context invisible (the expected transport) of the states X {layer k < L: [N, hidden]} at the positions t
-    [N], integrated over the innovations eps [M, layer, hidden]: {k: log R_k [N, vocab]}, or with `tokens` log R_k of those tokens
-    [N, token], centred by the mean over the vocabulary unless center=False. Differentiable when grad is enabled."""
+def read_expected(m: Model, cal, X: dict, t: torch.Tensor, eps: torch.Tensor, tokens: torch.Tensor | None = None):
+    """Return log mean probabilities, or selected vocabulary-centered readings."""
     L, dev = m.n_layers, m.device
     M, N = eps.shape[0], t.shape[0]
     ks = sorted(X)
@@ -270,6 +239,6 @@ def read_expected(m: Model, cal, X: dict, t: torch.Tensor, eps: torch.Tensor, to
         for s in range(0, N, step):
             z = torch.log_softmax(logits(m, Hg[s * M : (s + step) * M]), -1).view(-1, M, V)
             lr = torch.logsumexp(z, 1) - math.log(M)
-            parts.append(lr if tokens is None else lr[:, tokens] - (lr.mean(-1, keepdim=True) if center else 0))
+            parts.append(lr if tokens is None else lr[:, tokens] - lr.mean(-1, keepdim=True))
         out[k] = torch.cat(parts)
     return out

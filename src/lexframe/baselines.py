@@ -1,18 +1,4 @@
-"""Baselines to compare a frame with: the logit lens, and the Jacobian lens of Gurnee et al. (2026) as its reference
-implementation (github.com/anthropics/jacobian-lens) defines it. They are kept apart from the frame:
-
-    from lexframe.baselines import JacobianLens, LogitLens
-
-    LogitLens(model, tokenizer).state(text)[layer].logits()
-    JacobianLens(model, tokenizer).fit(texts).state(text)[layer].logits()
-
-A lens reads every hidden state of a layer with one map: the logit lens with the output head, the Jacobian lens with
-lm_head(final_norm(J_l x_l)) for the input x_l of block l. J_l is the gradient of the last block's output, summed over
-the target positions, with respect to x_l at a source position, averaged over the source positions and then over the
-fitting sequences. Positions before SKIP and the last position are left out, and a sequence starts with the
-tokenizer's BOS token when it has one. J_0 is the gradient with respect to the embedding, the input of block 0.
-state() reads a text as given, without BOS, like a frame. A lens state gives centred logits and gradients, indexed like a frame's
-State, but it has no bases and cannot steer."""
+"""Logit lens and Jacobian lens baselines."""
 
 from __future__ import annotations
 
@@ -94,9 +80,7 @@ def _fit_jacobian(m: Model, seqs: list[torch.Tensor]) -> torch.Tensor:
 
 
 class LensState:
-    """The hidden states of a text as a lens reads them, indexed like a frame's State: s[layer] or s[layer, position]. vector,
-    layers and positions as for a State; logits(labels=None) the lens's centred logits,
-    gradient(labels) the gradient of the labels' centred logits with respect to the states."""
+    """Lens readings and derivatives indexed by layer and position."""
 
     def __init__(self, lens, ids, xs, layers, positions, squeeze=(False, False)):
         self._lens, self._ids, self._xs = lens, ids, xs
@@ -182,8 +166,13 @@ class _Lens:
         if labels is None:  # the whole vocabulary, through the head itself
             vs, Wc = torch.arange(W.shape[0], device=self._m.device), None
         else:
-            vs = torch.tensor([label_id(self._m, t) for t in labels], device=self._m.device)
+            vs = torch.tensor([label_id(self._m, t) for t in labels], device=self._m.device, dtype=torch.long)
             Wc = W[vs].float() - W.mean(0, dtype=torch.float32)
+        if not len(vs):
+            shape = (len(s._layers), len(s._positions), 0)
+            if kind == 'gradient':
+                shape += (self._m.hidden_dim,)
+            return s._shape(torch.empty(shape, device=self._m.device, dtype=torch.float32))
         out = []
         for l in s._layers:
             h = s._xs[l][0, s._positions].to(self._m.device).float().clone().requires_grad_(kind == "gradient")
@@ -194,6 +183,9 @@ class _Lens:
                     z = z - z.mean(-1, keepdim=True)
                 else:
                     z = (x * self._m.output_scale) @ Wc.T
+                    bias = getattr(self._m.lm_head, "bias", None)
+                    if bias is not None:
+                        z = z + self._m.output_scale * (bias[vs].float() - bias.float().mean())
                 if kind == "logits":
                     out.append(z.detach())
                     continue
@@ -219,9 +211,7 @@ class JacobianLens(_Lens):
         self.jacobian: torch.Tensor | None = None
 
     def fit(self, texts: Iterable, size: int = 100) -> JacobianLens:
-        """Fit J_l on `size` sequences of 128 tokens of unlabelled `texts`, or on given token ids (one sequence per
-        row, used as given). The lens is kept in half precision, as the reference keeps it, and cached on disk in the
-        frame's cache folder ($LEXFRAME_CACHE or ~/.cache/lexframe)."""
+        """Fit and cache the Jacobian lens on text sequences or supplied token IDs."""
         texts = list(texts)
         if texts and isinstance(texts[0], torch.Tensor):
             seqs = [row[None].long() for t in texts for row in t.reshape(-1, t.shape[-1])][:size]

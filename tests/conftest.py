@@ -1,5 +1,4 @@
-"""Tiny random models of several families with a small word-level tokenizer, in 32 bit so that the exact identities
-hold to rounding."""
+"""Tiny float32 models and shared test fixtures."""
 
 import pytest
 import torch
@@ -80,12 +79,12 @@ def kind(request):
 @pytest.fixture(scope="session")
 def frame(kind, tmp_path_factory):
     cache = str(tmp_path_factory.mktemp("cache"))
-    return lf.LexFrame(hf_model(kind), tokenizer()).config(cache=cache, length=128, progress=False).init(TEXTS)
+    return lf.Frame(hf_model(kind), tokenizer()).config(cache=cache, length=128, progress=False).calibrate(TEXTS)
 
 
 def fresh(model, cache=None):
     """A calibrated frame of a model, without a cache by default and without a progress bar."""
-    return lf.LexFrame(model, tokenizer()).config(cache=cache, length=128, progress=False).init(TEXTS)
+    return lf.Frame(model, tokenizer()).config(cache=cache, length=128, progress=False).calibrate(TEXTS)
 
 
 def top_of(state, k=5):
@@ -109,3 +108,13 @@ def kl_of(state):
     if state._squeeze[1]:
         ref = ref[0]
     return kl(ref, torch.log_softmax(state.logits().float(), -1)).cpu().numpy()
+
+
+def dense_basis(x, c, j, metric):
+    """Dense adjoint of the constrained reading, independent of the production kernels."""
+    x, c, j, metric = x.double(), c.double(), j.double(), metric.double()
+    c = c - c.mean()
+    n, C = x @ metric @ x, c @ c
+    q = torch.eye(len(x), device=x.device, dtype=x.dtype) - torch.outer(x, metric @ x)/n
+    reading = torch.outer(c, metric @ x)/n + (j - torch.outer(c, c @ j)/C) @ q
+    return ((n/C) * torch.linalg.solve(metric, reading.T)).T

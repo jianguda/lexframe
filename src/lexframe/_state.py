@@ -1,6 +1,4 @@
-"""The operations of a State: the reading (what each state carries by itself: the expected transport, calibrated); the model's
-own gradients and column Jacobians (the context fixed), from which the gradients and the semantic bases (_basis) come; moves carried
-forward through the model; and steering."""
+"""Compute calibrated readings, true gradients and interventions."""
 
 from __future__ import annotations
 
@@ -8,29 +6,22 @@ import warnings
 
 import torch
 
-from ._model import final, head, label_id, logprobs, times_head
+from ._model import final, label_id, logprobs, times_head
 from ._model import logits as logits_of
-from ._transport import Prefix, read_expected, run, step
+from ._transport import Prefix, read_expected, step
 
 
-# ---- the reading
-
-def expected(f, xs, LS, P, vs=None, grad=False):
-    """What the states of the layers LS carry by themselves at the positions P: the centred log readings without context
-    [layer, position, label] for the label ids vs (None: the whole vocabulary), and with grad=True their gradients [layer,
-    position, label, hidden]. At the output layer, the model's own centred log-probabilities and gradients."""
+@torch.no_grad()
+def expected(f, xs, LS, P, vs=None):
+    """Return calibrated centered logits."""
     m, L = f._m, f._m.n_layers
     cal = f.calibration
     xi = f._points() if any(l < L for l in LS) else None
-    V = m.lm_head.weight.shape[0]
     samples = f._settings["samples"]
-    width = V if vs is None else len(vs)
-    # a gradient keeps the probabilities of every draw: about 2 GB of them per chunk of positions
-    n = max(1, (f._rows // samples) if not grad else (1 << 29) // (samples * V * 4))
+    n = max(1, f._rows // samples)
     Pt = torch.as_tensor(P, device=m.device)
-    grads = []
     inner = [l for l in LS if l < L]
-    if not grad and len(inner) > 1:  # the readings alone: every layer below the output in one pass of the expected transport
+    if len(inner) > 1:  # every layer below the output in one pass of the expected transport
         nb = max(1, f._rows // (samples * len(inner)))
         parts = {l: [] for l in inner}
         for s in range(0, len(Pt), nb):
@@ -45,41 +36,30 @@ def expected(f, xs, LS, P, vs=None, grad=False):
         done = {}
     for l in LS:
         h = xs[l][0]
-        cs, gs = [], []
+        cs = []
         for s in range(0, len(Pt), n):
             rows = Pt[s : s + n]
-            x = h[rows].detach().float().requires_grad_(grad)
-            with torch.set_grad_enabled(grad):
-                if l < L:
-                    c = read_expected(m, cal, {l: x.to(h.dtype)}, rows, xi, vs)[l]
-                    if vs is None:
-                        c = c - c.mean(-1, keepdim=True)
-                else:
-                    lp = logprobs(m, x.to(h.dtype))
-                    c = (lp if vs is None else lp[:, vs]) - lp.mean(-1, keepdim=True)
-                if grad:
-                    gs.append(torch.stack([torch.autograd.grad(c[:, j].sum(), x, retain_graph=j < width - 1)[0]
-                                           for j in range(width)], 1))  # fmt: skip
+            x = h[rows].float().to(h.dtype)
+            if l < L:
+                c = read_expected(m, cal, {l: x}, rows, xi, vs)[l]
+                if vs is None:
+                    c = c - c.mean(-1, keepdim=True)
+            else:
+                lp = logprobs(m, x)
+                c = (lp if vs is None else lp[:, vs]) - lp.mean(-1, keepdim=True)
             cs.append(c.detach().float())
         done[l] = torch.cat(cs)
-        if grad:
-            grads.append(torch.cat(gs).float())
-    return torch.stack([done[l] for l in sorted(done)]), (torch.stack(grads) if grad else None)
+    return torch.stack([done[l] for l in sorted(done)])
 
 
-# ---- the model's gradients
-
-JFLOATS = 1 << 28  # floats of the column Jacobians held at once (positions x hidden x hidden)
 OUT_ROWS = 1 << 24  # floats of the cotangent rows of one batched backward pass to a layer
 
 
-def _columns(f, xs, l, P, moves=None):
-    """The map of the states of layer l at the positions P (each on its own column, attending to the states of its prefix in the
-    run xs, the run's moves {layer: [1, T, hidden]} added where it passes them) to the final norm's output there: h [1, position,
-    hidden] -> [1, position, hidden]; the norm alone at the output."""
+def _columns(f, xs, l, P, moves=None, *, prefix=None):
+    """Fixed-prefix suffix including final normalization and existing moves."""
     m = f._m
     L = int(m.n_layers)
-    pre = Prefix(m, xs) if l < L else None
+    pre = (Prefix(m, xs) if prefix is None else prefix) if l < L else None
     moves = moves or {}
 
     def to_output(h):
@@ -92,52 +72,46 @@ def _columns(f, xs, l, P, moves=None):
     return to_output
 
 
-def _pull(f, xs, l, P, rows, moves=None):
-    """The cotangents rows(z) [row, position, out] at the final norm's output, given there the logits z [position, vocabulary],
-    pulled back to the states of layer l at the positions P: [row, position, hidden], and z."""
+def _pull(f, xs, l, P, rows, moves=None, *, prefix=None):
+    """Pull cotangent rows back to [row, position, hidden]."""
     m = f._m
-    to_output = _columns(f, xs, l, P, moves)
-    X = xs[l][:, P].detach().clone().requires_grad_(True)
+    to_output = _columns(f, xs, l, P, moves, prefix=prefix)
+    X = xs[l][:, P].detach().clone()
+    # Keep endpoint derivatives in float32.
+    if l == m.n_layers:
+        X = X.float()
+    X.requires_grad_(True)
+    differentiable_rows = torch.is_grad_enabled()
     with torch.enable_grad():
         nu = to_output(X)
-        with torch.no_grad():
-            z = head(m, nu[0])
-        E = rows(z)
-        chunk = max(1, OUT_ROWS // (len(P) * E.shape[-1]))
-        out = torch.cat([torch.autograd.grad(nu, X, E[a : a + chunk, None].to(nu.dtype), retain_graph=True, is_grads_batched=True)[0][:, 0]
-                         for a in range(0, E.shape[0], chunk)])  # fmt: skip
-    return out.float(), z
+        chunk = max(1, OUT_ROWS // (len(P) * rows.shape[-1]))
+        out = torch.cat([torch.autograd.grad(nu, X, rows[a : a + chunk, None].to(device=nu.device, dtype=nu.dtype), retain_graph=True, create_graph=differentiable_rows and rows.requires_grad, is_grads_batched=True)[0][:, 0]
+                         for a in range(0, rows.shape[0], chunk)])  # fmt: skip
+    return out.float()
 
 
 def gradients(f, xs, LS, P, vs, moves=None):
-    """The model's own gradients of the labels' centred log-probabilities at the output with respect to the states of the layers LS
-    at the positions P, the context fixed: [layer, position, label, hidden]."""
+    """True centred-output-logit gradients with fixed context: [layer, position, label, hidden]."""
     m = f._m
+    if not len(vs):
+        return torch.empty(len(LS), len(P), 0, m.hidden_dim, device=m.device, dtype=torch.float32)
     W = m.lm_head.weight
     s = float(m.output_scale)
 
-    def rows(z):  # d (z_v - mean z) / d nu = s (w_v - mean w)
-        return (s * (W[vs].float() - f._head_mean()))[:, None].expand(-1, z.shape[0], -1)  # [label, position, out]
-
-    return torch.stack([_pull(f, xs, l, P, rows, moves)[0].permute(1, 0, 2) for l in LS])
+    rows = (s * (W[vs].float() - f._head_mean()))[:, None].expand(-1, len(P), -1)  # [label, position, out]
+    return torch.stack([_pull(f, xs, l, P, rows, moves).permute(1, 0, 2) for l in LS])
 
 
-def jacobians(f, xs, l, P, moves=None):
-    """The Jacobians of the final norm's output with respect to the states of layer l at the positions P, the context fixed:
-    [position, out, in], and the output logits there [position, vocabulary]."""
+def jacobians(f, xs, l, P, moves=None, *, prefix=None):
+    """Return fixed-context final-norm Jacobians [position, out, in]."""
     d = xs[0].shape[-1]
-    J, z = _pull(f, xs, l, P, lambda z: torch.eye(d, device=z.device)[:, None].expand(-1, len(P), -1), moves)
-    return J.permute(1, 0, 2), z
+    rows = torch.eye(d, device=xs[l].device)[:, None].expand(-1, len(P), -1)
+    return _pull(f, xs, l, P, rows, moves, prefix=prefix).permute(1, 0, 2)
 
-
-# ---- moves
 
 @torch.no_grad()
 def propagate(m, xs, deltas, moves=None):
-    """The states of every layer of the run xs after the new moves deltas {layer: [1, T, hidden]}, each added to its layer's states
-    and carried forward through the model's own layers (every position attending to the moved states of its prefix), in increasing
-    order of layer, the run's earlier moves (moves, in the same form) added again above the lowest new one: [L + 1] states, the
-    same as xs below the lowest moved layer."""
+    """Recompute the run after new deltas while retaining existing moves."""
     L = m.n_layers
     l0 = min(deltas)
     every = combine(moves, deltas)
@@ -163,8 +137,6 @@ def combine(moves, deltas):
     return out
 
 
-# ---- steering
-
 EPS = torch.finfo(torch.float32).eps  # the working precision: the smallest curvature, decrease and step it tells apart
 TOLERANCE = 0.02  # the relative error of the labels' changes at which steering stops, and D's relative predicted decrease
 ZETA = 0.8  # the normal step's share of the radius (Byrd-Omojokun)
@@ -173,39 +145,19 @@ LOW, HIGH = 0.25, 0.75  # the ratios of actual to predicted decrease that shrink
 
 
 def steer(state, weights, tol):
-    """Move the selected states of one layer so that each label's coordinate (its centred output log-probability, as the bases'
-    coefficients change) changes by its weight, at the selected positions (the other positions stay), while the output's
-    distribution over the other labels changes least, and carry the move forward through the model. Each selected state x is
-    rotated at its norm to solve
-
-        min D(x) = KL(q0 || q)   subject to   dc_S = w,   |x| = |x0|,
-
-    q the output's distribution over the other labels (renormalised) and q0 that before the move: every label weighed by its
-    probability. D is -q0^T z + log sum exp z of the others' logits z (up to a constant), so its gradient is q - q0 and its curvature
-    the Fisher metric of q (diag q - q q^T), exactly. The norm is kept because a state's norm weighs it against every later write:
-    scaling it is a channel the model's states do not use. It is solved by a trust-region SQP method (Byrd-Omojokun's composite
-    step, judged change first): with J the map of the state to the final norm's output (the context fixed; the bases' Jacobian), K
-    the Fisher metric in that space (one pass over the head), M = J^T K J, g the gradient of D and R the labels' gradients (as
-    State.gradient), all orthogonal to the state, each step within the radius D is
-        n = R^+ rem, cut to 0.8 D:                         the shortest rotation towards the change still to make (the normal step);
-        t with R t = 0, |t| <= (D^2 - |n|^2)^1/2:          the least of (g + M n)^T t + t^T M t / 2 there (the tangential step),
-                                                           solved exactly in the eigenbasis of M.
-    The trust region keeps the problem well posed where the metric is flat (moves that change only improbable labels). The
-    positions are moved from left to right: a position's move changes no earlier position's output, so each is solved exactly
-    given the moves before it. A step is measured on the moved run's own output, the change first: while the change is not made
-    within the tolerance, a step is taken where it brings the change still to make down; once it is, where the change stays made
-    and D comes down. The radius follows the ratio of the actual to the predicted decrease of what is judged (quartered below 1/4,
-    doubled above 3/4 at the boundary), from the length of the shortest rotation up to the state's norm; J and M are taken again
-    where a step with an older J disappoints. It stops where the change is made within the tolerance and D's predicted decrease is
-    within the tolerance of D, or where the radius falls below the working precision; it warns where a change is not reached."""
+    """Target output-logit changes at fixed Euclidean norm while minimizing other-label KL."""
     f = state._frame
     m = f._m
     if len(state._layers) != 1:
         raise ValueError("steer one layer at a time; steer the moved State again to move another layer")
     l = state._layers[0]
     labels = list(weights)
-    vs = torch.tensor([label_id(m, t) for t in labels], device=m.device)
+    vs = torch.tensor([label_id(m, t) for t in labels], device=m.device, dtype=torch.long)
     w = torch.tensor([float(weights[t]) for t in labels], dtype=torch.float32)
+    if not bool(torch.isfinite(w).all()):
+        raise ValueError('steer changes must be finite')
+    if not bool(w.any()):
+        return state._run(state._xs, state._moves)
     xs = state._xs
     X0 = xs[l][0].float()
     X = X0.clone()
@@ -221,8 +173,7 @@ def steer(state, weights, tol):
 
 
 def _fisher(f, z, others):
-    """The Fisher metric of the others' distribution q in the space of the final norm's output, K [d, d], at the logits z
-    [vocabulary]: s^2 (W^T diag(q) W - a a^T), a = W^T q. One pass over the head."""
+    """Fisher metric of the other-label distribution in final-norm coordinates."""
     m = f._m
     W = m.lm_head.weight
     V, s = W.shape[0], float(m.output_scale)
@@ -238,16 +189,16 @@ def _fisher(f, z, others):
 
 
 def _tangential(lam, gv, Cv, radius):
-    """The trust-region step of the model g^T t + t^T M t / 2 with C t = 0 and |t| <= radius, exactly, in the eigenbasis of M
-    (eigenvalues lam, gv = V^T g, Cv = C V): t(mu) = -(M + mu I)^-1 (g + C^T kappa) with kappa making C t = 0 and the least mu >= 0
-    that fits, found by bisection of log mu to the working precision. Returns V^T t."""
+    """Solve the constrained quadratic trust-region step in the Hessian eigenbasis."""
     if radius <= 0 or float(gv.norm()) == 0:
         return torch.zeros_like(gv)
 
     def step(mu):
         wt = 1 / (lam + mu)
         CW = Cv * wt
-        kappa = torch.linalg.lstsq(CW @ Cv.T, -(CW @ gv)[:, None]).solution[:, 0]
+        # CPU SVD avoids gelsy's pivot-state bug in older PyTorch versions.
+        kappa = torch.linalg.lstsq(CW @ Cv.T, -(CW @ gv)[:, None],
+                                  driver="gelsd" if Cv.device.type == "cpu" else None).solution[:, 0]
         return -wt * (gv + Cv.T @ kappa)
 
     lo = EPS * lam.max().clamp_min(torch.finfo(lam.dtype).tiny)
@@ -265,9 +216,7 @@ def _tangential(lam, gv, Cv, radius):
 
 
 def _steer_one(f, xs, moves, X, l, t, vs, w, tol):
-    """Rotate the state of layer l at position t in the run xs (with the moves {layer: change}) with the states X of layer l [T,
-    hidden] (the earlier positions already moved) so that the labels vs change by w from their values in the run xs, the others'
-    distribution changing least: the moved state and the relative error."""
+    """Steer one state; return the moved state and relative target error."""
     m = f._m
     L = int(m.n_layers)
     s = float(m.output_scale)
@@ -306,8 +255,8 @@ def _steer_one(f, xs, moves, X, l, t, vs, w, tol):
     D, e, rem, err = state_of(z)
     radius, lin, fresh = None, None, False
     while True:
-        if lin is None:  # J and M at the moved state: the bases' Jacobian and the others' Fisher metric
-            J, _ = jacobians(f, run_, l, [t], moves)
+        if lin is None:  # J and M at the moved state: the suffix Jacobian and the others' Fisher metric
+            J = jacobians(f, run_, l, [t], moves)
             u = x[t] / r
             J = J[0] - (J[0] @ u)[:, None] * u  # [out, in], orthogonal to the state: a rotation
             Mx = J.T @ _fisher(f, z, others) @ J
@@ -315,19 +264,17 @@ def _steer_one(f, xs, moves, X, l, t, vs, w, tol):
             lam = lam.clamp_min(0)
             lin, fresh = True, True
         # one batched backward pass at the moved state: the labels' gradients and D's gradient
-        def rows(zz, e=e):
-            lab_rows = s * (W[vs].float() - f._head_mean())  # the labels' centred logits
-            d_row = s * times_head(m, e)  # sum over the others of (q - q0)_v times their logits' covectors
-            return torch.cat([lab_rows, d_row[None]])[:, None]
-
-        G, _ = _pull(f, run_, l, [t], rows, moves)
-        G = G[:, 0]
+        lab_rows = s * (W[vs].float() - f._head_mean())  # the labels' centred logits
+        d_row = s * times_head(m, e)  # sum over the others of (q - q0)_v times their logits' covectors
+        rows = torch.cat([lab_rows, d_row[None]])[:, None]
+        G = _pull(f, run_, l, [t], rows, moves)[:, 0]
         u = x[t] / r
         G = G - (G @ u)[:, None] * u
         k = len(vs)
         R, g = G[:k], G[k]
         rj = rem.to(G.device)
-        n_ = R.T @ torch.linalg.lstsq(R @ R.T, rj[:, None]).solution[:, 0]  # the shortest rotation towards the change
+        n_ = R.T @ torch.linalg.lstsq(R @ R.T, rj[:, None],
+                                     driver="gelsd" if R.device.type == "cpu" else None).solution[:, 0]  # the shortest rotation towards the change
         if radius is None:
             radius = min(float(n_.norm()), r)  # the scale of the problem: the shortest rotation's length
         if float(n_.norm()) > ZETA * radius:

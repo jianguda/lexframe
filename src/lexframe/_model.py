@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import operator
+import numpy as np
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -63,9 +65,7 @@ class Model:
         return (ids[None] if ids.dim() == 1 else ids).to(self.device)
 
     def position_embeddings(self, k: int, n: int, twice: bool = False):
-        """The position embeddings that layer k receives for positions 0..n-1, or for 0..n-1 twice in a row (a prefix of
-        reference states followed by the queries at the same positions). They are produced by the model itself, from
-        a forward pass with these position ids, so their form is whatever the architecture uses."""
+        """Return model-generated position embeddings, optionally repeated for reference and query."""
         key = (n, twice)
         if key not in self.pe:
             pos = torch.arange(n, device=self.device)
@@ -89,8 +89,7 @@ class _Captured(Exception):
 
 @torch.no_grad()
 def _capture_position_embeddings(m: Model, pos: torch.Tensor) -> dict:
-    """Layer k's position_embeddings argument for a sequence with position ids pos, from the model's own forward pass;
-    the pass stops once the last layer has received its argument."""
+    """Capture position embeddings from the model forward pass."""
     got, hooks = {}, []
     for k, layer in enumerate(m.layers):
 
@@ -132,10 +131,14 @@ def wrap(hf, tokenizer=None) -> Model:
         raise NotImplementedError(
             f"{type(hf).__name__} is not a decoder whose layers have `self_attn` and a final `norm`"
         )
+    cfg = getattr(hf.config, "text_config", None) or hf.config
+    if getattr(cfg, "final_logit_softcapping", None) is not None:
+        raise NotImplementedError(
+            "final logit softcapping is not supported: LexFrame requires a linear output head"
+        )
     hf.eval()
     for p in hf.parameters():
         p.requires_grad_(False)
-    cfg = getattr(hf.config, "text_config", None) or hf.config
     scale = getattr(cfg, "logits_scaling", None) or 1.0
     return Model(
         hf,
@@ -150,8 +153,7 @@ def wrap(hf, tokenizer=None) -> Model:
 
 @contextlib.contextmanager
 def eager(m: Model):
-    """Run attention and mixture-of-experts modules with their plain implementations, which accept any additive mask
-    and support forward-mode differentiation."""
+    """Use plain attention and MoE implementations for additive masks and forward AD."""
     cfgs = [c for c in (m.hf.config, getattr(m.hf.config, "text_config", None)) if c is not None]
     keys = [k for k in ("_attn_implementation", "_experts_implementation") if all(hasattr(c, k) for c in cfgs)]
     old = [[getattr(c, k) for k in keys] for c in cfgs]
@@ -252,15 +254,17 @@ def final(m: Model, h: torch.Tensor) -> torch.Tensor:
     """The final norm's output, in float32: the body runs in the model's precision, its readout in float32."""
     norm = m.final_norm
     if any(p.dtype != torch.float32 for p in getattr(norm, "parameters", lambda: [])()):
-        if "norm" not in m.out:
+        key = (id(norm), tuple(_tensor_key(t) for t in (*norm.parameters(), *norm.buffers())),
+               getattr(norm, "eps", None), getattr(norm, "variance_epsilon", None))
+        if m.out.get("norm_key") != key:
             m.out["norm"] = copy.deepcopy(norm).float()
+            m.out["norm_key"] = key
         norm = m.out["norm"]
     return norm(h.float()).float()
 
 
 def head(m: Model, nu: torch.Tensor) -> torch.Tensor:
-    """The logits of the final norm's output nu (float32) [..., hidden] -> [..., vocabulary], in float32, the head's rows cast in
-    blocks (no float32 copy of the head)."""
+    """Read float32 logits from normalized states, casting the head in blocks."""
     W, b = m.lm_head.weight, getattr(m.lm_head, "bias", None)
     nu = nu.float()
     if W.dtype == torch.float32:
@@ -269,7 +273,7 @@ def head(m: Model, nu: torch.Tensor) -> torch.Tensor:
         z = torch.cat([nu @ W[i : i + HEAD_ROWS].float().T for i in range(0, W.shape[0], HEAD_ROWS)], -1)
         if b is not None:
             z = z + b.float()
-    return z * m.output_scale  # before any soft cap: the cap is the softmax's to apply
+    return z * m.output_scale
 
 
 def times_head(m: Model, a: torch.Tensor) -> torch.Tensor:
@@ -287,10 +291,7 @@ def logprobs(m: Model, h: torch.Tensor) -> torch.Tensor:
 
 
 def kl(lp: torch.Tensor, lq: torch.Tensor) -> torch.Tensor:
-    """KL(p || q) from log-probabilities, free of the cancellation of two separately rounded log-softmaxes: the log-ratio
-    d = log q - log p is centred under p, so a common rounding offset of the two normalisers cancels exactly, and
-    KL = -sum p (d_c - log1p(sum p expm1(d_c))) is accurate for small divergences and never negative. Rows where the ratio overflows
-    take the naive sum."""
+    """Compute KL(p || q) from log-probabilities accurately for small divergences."""
     p = lp.exp()
     naive = (p * (lp - lq)).sum(-1)
     d = torch.where(p > 0, lq - lp, torch.zeros_like(lp))
@@ -299,17 +300,34 @@ def kl(lp: torch.Tensor, lq: torch.Tensor) -> torch.Tensor:
     return torch.where(torch.isfinite(fixed), fixed, naive)
 
 
+def _tensor_key(value):
+    """Identity and normal PyTorch mutation version, without reading tensor data."""
+    if value is None:
+        return None
+    return (id(value), value.data_ptr(), value._version, value.shape, value.stride(), value.dtype, value.device)
+
+
+
+def _index(value):
+    """An integer index, without float truncation or boolean coercion."""
+    if isinstance(value, (bool, np.bool_)) or (isinstance(value, torch.Tensor) and value.dtype == torch.bool):
+        raise TypeError('an integer index is required, not a boolean')
+    return operator.index(value)
+
+
 def label_id(m: Model, label: int | str) -> int:
-    """The id of a label, given as an id or as a string: one that the tokenizer encodes to exactly one token, or any label text that
-    decoding returns (special tokens and byte fragments included)."""
+    """Resolve an integer ID or a single-token string, including decoded token fragments."""
     if not isinstance(label, str):
-        return int(label)
+        value = _index(label)
+        if not 0 <= value < m.lm_head.weight.shape[0]:
+            raise ValueError('label ID is outside the vocabulary')
+        return value
     tok = m.tokenizer
     if tok is None:
         raise ValueError(f"a label given as the string {label!r} needs the tokenizer")
     ids = tok.encode(label, add_special_tokens=False)
     if len(ids) == 1:
-        return ids[0]
+        return label_id(m, ids[0])
     decoded = getattr(m, "_decoded", None)
     if decoded is None:  # the text of every vocabulary entry, the first id for each
         decoded = {}
