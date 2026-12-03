@@ -21,7 +21,7 @@ All hidden vectors, including the final layer's, are before final normalization.
 |---|---|
 | `layer`, `position` | Resolved layer and token position |
 | `vector` | Native hidden vector `[hidden]` |
-| `logits(labels=None)` | Centered calibrated logits `[label]`; the model's own centered output at the final layer |
+| `logits(labels=None)` | Geometric logits `[label]`, equal to the model's centered output at the final layer |
 | `basis(labels=None)` | Native label basis vectors `[label, hidden]` |
 | `compose(coefficients)` | Combine `[..., vocabulary]` label weights into `[..., hidden]` vectors |
 | `project(hidden, labels=None)` | Read `[..., hidden]` vectors in this State's frame, returning `[..., label]` |
@@ -51,13 +51,39 @@ contributions.sum(0)  # state.logits(labels), up to rounding
 ```
 
 These are additive readings, not causal effects. A coefficient vector need not survive `project(compose(coefficients))`.
-Use true gradients for a first-order estimate and a moved run to measure the actual effect of removing that write:
+Split the write in the fixed output metric using the full vocabulary for `beta`. Compare its readings and true responses.
+
+```python
+c = state.logits().double()
+beta = (c @ state.project(write).double()) / c.square().sum()
+radial = beta * state.vector.double()
+components = torch.stack((write.double() - radial, radial))
+readings = state.project(components, labels)
+responses = components @ state.gradient(labels).double().T
+```
+
+The angular and radial rows sum to the full-write projection and true derivative in their respective results. Subtract two
+label entries to get a candidate logit difference. Compare the start and midpoint estimates with the actual write removal.
 
 ```python
 delta = -write
 predicted = state.gradient(labels) @ delta
+midpoint = (state + 0.5 * delta)[state.layer]
+midpoint_estimate = midpoint.gradient(labels) @ delta
 moved = state + delta
 observed = moved[-1].logits(labels) - trace[-1].logits(labels)
+```
+
+The walkthrough follows the radial write through the actual suffix using one backward pass and one JVP per block. The angular
+contributions and final radial remainder sum to the starting state's true radial response. Check the sum in FP32 with a
+centered finite difference.
+
+```python
+eps = 0.02
+plus = (state + eps * radial)[-1].logits(labels).double()
+minus = (state - eps * radial)[-1].logits(labels).double()
+change = plus - minus
+finite_response = (change[0] - change[1]) / (2 * eps)
 ```
 
 Interventions return all layers at the same token position. Previous moves remain in effect, and another layer can be selected
@@ -95,6 +121,8 @@ equivalent basis, composition and projection calculations can differ more with b
 checking these identities closely. Basis operations require CPU or CUDA, final RMSNorm,
 LayerNorm or Identity, a full-column-rank centered output head, nonzero normalization gains, and nonzero state and reading.
 Final-logit softcapping is unsupported.
+Calibration checks native logits. For recurrent mixers such as Qwen3.5's Gated DeltaNet, `ablate(part="attention")`
+removes the full mixer write.
 
 The optional lenses keep their own `[layer, position]` interface and return derivatives of lens readings:
 

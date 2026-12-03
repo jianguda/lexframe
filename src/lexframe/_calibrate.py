@@ -16,6 +16,7 @@ WINDOW = 400  # texts read from each evenly spaced start per 128 tokens of a seq
 BATCH_TOKENS = 1024  # tokens per batch of the first pass
 GROUP_TOKENS = 4096  # tokens per forward pass of the second pass
 ITERATIONS = 500  # at most, of the evidence fixed point
+RESIDENT_RIDGE_BYTES = 1_500_000_000
 
 
 class _Moments:
@@ -96,6 +97,7 @@ def _merge(ms):
 class Calibration:
     """Per-layer ridge regression and residual statistics for attention writes."""
 
+    FORMAT = "1.6.0"  # version of the stored calibration statistics
     FIELDS = ("ubar", "abar", "Q", "lam", "QA", "rho", "off", "fac", "count")
 
     def __init__(self, ubar, abar, Q, lam, QA, rho, off, fac, count, stats, model_id):
@@ -119,18 +121,16 @@ class Calibration:
         return fn
 
     def to(self, device):
-        big = lambda t: t if t.device.type == "cpu" else t.to(device)  # large tables stay where calibrate() put them
+        table_device = device if 8 * self.Q.numel() <= RESIDENT_RIDGE_BYTES else "cpu"
         f = {k: getattr(self, k) for k in self.FIELDS}
-        f = {k: (v if v is None else big(v) if k in ("Q", "QA", "fac") else v if k == "count" else v.to(device))
+        f = {k: (v if v is None else v.to(table_device) if k in ("Q", "QA", "fac") else v if k == "count" else v.to(device))
              for k, v in f.items()}
         return Calibration(**f, stats=self.stats, model_id=self.model_id)
 
     def save(self, path: str) -> None:
-        from . import __version__
-
         torch.save(
             {
-                "format": __version__,
+                "format": self.FORMAT,
                 "model_id": self.model_id,
                 "stats": self.stats,
                 **{k: None if getattr(self, k) is None else getattr(self, k).cpu() for k in self.FIELDS},
@@ -140,11 +140,9 @@ class Calibration:
 
     @staticmethod
     def load(path: str, model: Model) -> Calibration:
-        from . import __version__
-
         z = torch.load(path, map_location="cpu", weights_only=True)
-        if z.get("format") != __version__:
-            raise ValueError(f"{path}: not a calibration of lexframe {__version__}")
+        if z.get("format") != Calibration.FORMAT:
+            raise ValueError(f"{path}: unsupported calibration format")
         c = Calibration(**{k: z[k] for k in Calibration.FIELDS}, stats=z["stats"], model_id=z["model_id"])
         if c.model_id != model_id(model):
             raise ValueError(f"{path} was calibrated for {c.model_id}, not for {model_id(model)}")
@@ -209,7 +207,14 @@ def evidence(lam, q, tr, n, rho):
     r = rho
     for _ in range(ITERATIONS):
         g = float((lam / (lam + r)).sum())
-        new = g * rss(r) / (float((q / (lam + r) ** 2).sum()) * (n - g))
+        denominator = float((q / (lam + r) ** 2).sum()) * (n - g)
+        if not 0 < denominator < float("inf"):
+            r = rho
+            break
+        new = g * rss(r) / denominator
+        if not 0 < new < float("inf"):
+            r = rho
+            break
         done = abs(new / r - 1) < 1e-6
         r = new
         if done:
@@ -270,7 +275,7 @@ def calibrate(m: Model, batches: Iterable, progress: bool = False) -> Calibratio
     batches = list(batches)
     bank = _Moments(m, batches, progress)
     L, d, dev, K = bank.L, bank.d, bank.dev, bank.K
-    store = "cpu" if L * d * d * 8 > 1500000000.0 else dev
+    store = "cpu" if L * d * d * 8 > RESIDENT_RIDGE_BYTES else dev
     ubar = torch.empty(L, d, device=dev)
     abar = torch.empty(L, d, device=dev)
     stats = []

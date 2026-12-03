@@ -2,8 +2,13 @@
 import pytest
 import torch
 
-from lexframe._basis import HeadGeometry, NativeValueGeometry, _write_basis, norm_reference_chol
-from conftest import dense_basis
+from lexframe import Frame
+from lexframe import _state
+from lexframe._basis import (
+    HeadGeometry, NativeValueGeometry, _fixed_jvp, _gradient_anchor, _write_basis, gradient_coordinates, gradient_from_coordinates,
+    gradient_responses, norm_reference_chol,
+)
+from conftest import TEXT, dense_basis, hf_model, tokenizer
 
 
 def basis_rows(x, c, head, transport, chol):
@@ -144,3 +149,70 @@ def test_native_rms_endpoint_and_normalization_differential(epsilon):
     response = delta @ dn.T @ a.T
     correction = -(delta @ x)[:, None] * c / (len(x)*radius.square())
     torch.testing.assert_close(response - delta @ reading.T, correction, atol=1e-11, rtol=1e-11)
+
+
+def test_geometric_gradient_coordinates_recover_native_covectors(frame):
+    trace = frame.trace(TEXT)
+    for state in (trace[2], trace[-1]):
+        selected = state._selection
+        ids = [5, 12, 18]
+        gradients = state.gradient(ids).double()
+        radial, angular = gradient_responses(selected, gradients)
+        _, subset = gradient_responses(selected, gradients, ids)
+        torch.testing.assert_close(subset, angular[:, ids], rtol=2e-5, atol=2e-6)
+        torch.testing.assert_close(radial, gradients @ state.vector.double())
+        encoded_radial, coordinates = gradient_coordinates(selected, gradients)
+        torch.testing.assert_close(encoded_radial, radial)
+        _, chol, x = _gradient_anchor(selected)
+        whitened = torch.linalg.solve_triangular(chol, gradients.T, upper=False)
+        torch.testing.assert_close(coordinates @ coordinates.T + torch.outer(radial, radial),
+                                   (x @ chol).square().sum() * (whitened.T @ whitened), rtol=2e-5, atol=2e-6)
+        recovered = gradient_from_coordinates(selected, radial, coordinates)
+        assert (recovered - gradients).norm() < 2e-4 * gradients.norm()
+        roundtrip = gradient_coordinates(selected, recovered)
+        for actual, expected in zip(roundtrip, (radial, coordinates), strict=True):
+            torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+        c = state.logits().double()
+        c -= c.mean()
+        n = c @ c
+        expected = (radial[:, None] * c + angular - (angular @ c / n)[:, None] * c) / n
+        torch.testing.assert_close(gradients @ state.basis().double().T, expected, rtol=2e-4, atol=4e-6)
+
+
+def test_many_native_pushforwards_reuse_one_suffix(frame, monkeypatch):
+    state = frame.trace(TEXT)[2]
+    x = state.vector.double()
+    writes = torch.stack((x, x.roll(1), x.roll(2))).requires_grad_()
+    expected = torch.stack([_fixed_jvp(state._selection, row) for row in writes])
+    columns = _state._columns
+    calls = []
+
+    def observe(*args, **kwargs):
+        suffix = columns(*args, **kwargs)
+
+        def run(value):
+            calls.append(None)
+            return suffix(value)
+
+        return run
+
+    monkeypatch.setattr(_state, '_columns', observe)
+    actual = _fixed_jvp(state._selection, writes)
+    assert len(calls) == 1
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for output in (actual, expected):
+        assert output.requires_grad
+    first, = torch.autograd.grad(actual.square().sum(), writes)
+    second, = torch.autograd.grad(expected.square().sum(), writes)
+    torch.testing.assert_close(first, second)
+
+
+def test_native_gradient_after_precision_change():
+    model = hf_model('llama').eval()
+    frame = Frame(model, tokenizer())
+    before = frame.trace(TEXT)[1].gradient([5, 12])
+    model.to(dtype=torch.bfloat16)
+    after = frame.trace(TEXT)[1].gradient([5, 12])
+    ref = Frame(model, tokenizer()).trace(TEXT)[1].gradient([5, 12])
+    assert torch.isfinite(before).all() and torch.isfinite(after).all()
+    torch.testing.assert_close(after, ref, rtol=0, atol=0)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from ._model import _index, _second, block, eager, innorm, own_attention
-from ._transport import attend, causal, mask
+from ._transport import _attention, attend, causal, mask
 
 
 @torch.no_grad()
@@ -22,10 +22,10 @@ def sources(m, j, u, t, a):
     hook = o.register_forward_pre_hook(lambda _m, inp: got.__setitem__("ctx", inp[0]))
     try:
         with eager(m):
-            r = at(hidden_states=h, position_embeddings=pe, attention_mask=causal(m, j, n, dev, dt))
+            r = _attention(m, j, h, pe, causal(m, j, n, dev, dt))
             weights = r[1] if isinstance(r, tuple) and len(r) > 1 else None
             # Self-attention exposes each source value to the hook.
-            at(hidden_states=h, position_embeddings=pe, attention_mask=mask(n, False, None, dev, dt))
+            _attention(m, j, h, pe, mask(n, False, None, dev, dt))
     finally:
         hook.remove()
     if weights is None or "ctx" not in got:
@@ -50,8 +50,12 @@ def _parts(m, h, k):
     """Return the attention input, attention write and intermediate residual of block k."""
     u = innorm(m, k)(h)
     a = attend(m, k, u, u)
+    layer = m.layers[k]
+    second = _second(layer)
+    if second is None or getattr(layer, "use_parallel_residual", False):
+        return u[0], a[0].float(), h + a
     mid = []
-    hook = _second(m.layers[k]).register_forward_pre_hook(lambda _m, inp: mid.append(inp[0]))
+    hook = second.register_forward_pre_hook(lambda _m, inp: mid.append(inp[0]))
     try:
         block(m, k, h[0], lambda q, s: a[0, s : s + q.shape[0]].to(q.dtype))
     finally:
@@ -70,6 +74,8 @@ def ablate(m, xs, P, layer, part, source):
     if source is not None and part != "all":
         raise ValueError("a source is removed from the layer's attention: give part='all' (the default) with source")
     if source is not None:
+        if m.recurrent(layer):
+            raise ValueError("source-position ablation requires additive attention contributions; use block or mixer ablation")
         source = _index(source)
         for t in P:
             if not -t - 1 <= source <= t:

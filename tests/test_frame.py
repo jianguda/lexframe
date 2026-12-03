@@ -12,7 +12,7 @@ from lexframe._basis import _head_geometry
 from lexframe._basis import native_metric_chol
 from conftest import dense_basis
 from lexframe._model import forward, label_id, logits
-from lexframe._transport import run
+from lexframe._transport import Prefix, run
 from conftest import FAMILIES, L, TEXT, V, fresh, hf_model, kl_of, tokenizer
 
 T = len(TEXT.split())
@@ -46,13 +46,17 @@ def _slope(states, k, t, delta, label, eps=1e-3):
     return (out(states[k, t] + eps * delta) - out(states[k, t] - eps * delta)) / (2 * eps)
 
 
-def test_calibration_cache(kind, tmp_path):
+def test_calibration_cache(kind, tmp_path, monkeypatch):
     """Calibration reproduces the model and reuses matching cached statistics."""
     model = hf_model(kind)
-    a = fresh(model, cache=str(tmp_path))
+    with monkeypatch.context() as previous:
+        previous.setattr(lf, "__version__", "1.6.0")
+        a = fresh(model, cache=str(tmp_path))
     i = a._identities
     assert i["ok"] and i["visible_all_layers"] < 1e-4 and i["invisible_first_position"] < 1e-4
-    b = fresh(model, cache=str(tmp_path))
+    with monkeypatch.context() as cached:
+        cached.setattr("lexframe._frame.calibrate", lambda *a, **kw: pytest.fail("refitted a matching calibration"))
+        b = fresh(model, cache=str(tmp_path))
     assert len(os.listdir(tmp_path)) == 1 and torch.equal(a.calibration.fac, b.calibration.fac)
     fresh(hf_model(kind, seed=5), cache=str(tmp_path))
     assert len(os.listdir(tmp_path)) == 2
@@ -64,6 +68,48 @@ def test_calibration_takes_one_block_from_each_text(frame):
     texts = [f"{w} " * 200 for w in ("the", "city", "tower", "river")]
     b = torch.cat(spread(frame._m, texts, 4, 128))
     assert b.shape == (4, 128) and len({int(r[0]) for r in b}) == 4
+
+
+@pytest.mark.parametrize("signal", [0.0, 1.0])
+def test_degenerate_evidence_retains_cross_validation_ridge(signal):
+    from lexframe._calibrate import evidence
+
+    spectrum = torch.tensor([1.0, 0.0], dtype=torch.float64)
+    energy = torch.tensor([signal, 0.0], dtype=torch.float64)
+    cross_validated = 2.0**-30
+    ridge, degrees = evidence(spectrum, energy, 1.0, 4, cross_validated)
+    assert ridge == cross_validated
+    assert degrees == pytest.approx(1 / (1 + cross_validated))
+
+
+def test_first_position_uses_only_native_attention(frame, monkeypatch):
+    def unused(*_args):
+        pytest.fail("the first position has no other attention source")
+
+    monkeypatch.setattr(frame, "_points", unused)
+    monkeypatch.setattr(frame.calibration, "typical", unused)
+    first = frame.trace(TEXT, position=0)
+    readings = first.logits()
+    torch.testing.assert_close(readings, first[-1].logits().expand_as(readings), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("family", ["llama", "qwen3", "smollm3"])
+def test_prefix_projections_match_native_cache_with_hooks(family, monkeypatch):
+    frame = Frame(hf_model(family), TOK)
+    states = frame._states(TEXT)
+    native = frame._m
+    with monkeypatch.context() as projection:
+        projection.setattr("lexframe._transport.causal", lambda *_: pytest.fail("recomputed attention for the cache"))
+        projected = [Prefix(native, states._xs)(k) for k in range(native.n_layers)]
+    for k, expected in enumerate(projected):
+        calls = []
+        hook = native.layers[k].self_attn.register_forward_hook(lambda *_: calls.append(k))
+        try:
+            actual = Prefix(native, states._xs)(k)
+        finally:
+            hook.remove()
+        assert calls == [k]
+        assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
 
 
 @pytest.mark.parametrize("family", list(FAMILIES))
@@ -136,22 +182,35 @@ def test_a_bf16_model_is_read_in_float32():
         before = actual
 
 
-@pytest.mark.parametrize('normalization', ['gemma', 'layer'])
+def test_final_reading_retains_small_centered_logits():
+    model = hf_model("llama")
+    with torch.no_grad():
+        model.lm_head.weight.mul_(1e-7)
+    frame = Frame(model, TOK)
+    state = frame.trace(TEXT)[-1]
+    expected = _centred(logits(frame._m, state.vector[None]))[0]
+    assert expected.abs().max() > 0
+    torch.testing.assert_close(state.logits(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(state.logits(LABELS), expected[LABELS], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('normalization', ['gemma', 'qwen3_5', 'layer'])
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float64])
 def test_fixed_metric_uses_the_actual_float32_normalization_gain(normalization, dtype):
-    model = hf_model('gemma3' if normalization == 'gemma' else 'llama', seed=1801)
+    family = {'gemma': 'gemma3', 'qwen3_5': 'qwen3_5', 'layer': 'llama'}[normalization]
+    model = hf_model(family, seed=1801)
     width = model.config.hidden_size
     if normalization == 'layer':
         model.model.norm = torch.nn.LayerNorm(width, eps=.03)
     with torch.no_grad():
-        values = torch.linspace(-.3, .3, width) if normalization == 'gemma' else torch.linspace(.6, 1.8, width)
+        values = torch.linspace(-.3, .3, width) if normalization != 'layer' else torch.linspace(.6, 1.8, width)
         model.model.norm.weight.copy_(values)
     model.to(dtype)
     state = lf.Frame(model, tokenizer()).trace(TEXT)[-1]
     head = _head_geometry(state._selection._frame)
     chol = native_metric_chol(state._selection._frame, head)
     norm = copy.deepcopy(model.model.norm).float()
-    gain = (1 + norm.weight if normalization == 'gemma' else norm.weight).double()
+    gain = (1 + norm.weight if normalization != 'layer' else norm.weight).double()
     a = head.a.double()
     decoder = a * gain
     torch.testing.assert_close(chol @ chol.T, decoder.T @ decoder, atol=1e-11, rtol=1e-11)
@@ -159,19 +218,51 @@ def test_fixed_metric_uses_the_actual_float32_normalization_gain(normalization, 
     transport = torch.autograd.functional.jacobian(norm, x).double()
     labels = [3, 9, 3]
     torch.testing.assert_close(state.gradient(labels).double(), (a @ transport)[labels], atol=2e-6, rtol=3e-5)
-    if normalization == 'gemma':
+    if normalization != 'layer':
         radius = (x.double().square().mean() + norm.eps).sqrt()
         expected = radius * torch.linalg.pinv(a).T[labels] / gain
         torch.testing.assert_close(state.basis(labels).double(), expected, atol=3e-7, rtol=3e-5)
 
 
-def test_nonlinear_output_softcap_is_explicitly_rejected():
-    from transformers import Gemma2Config, Gemma2ForCausalLM
-    from conftest import COMMON
-    model = Gemma2ForCausalLM(Gemma2Config(**COMMON, head_dim=16, final_logit_softcapping=.05))
-    with pytest.raises(NotImplementedError, match='linear output head'):
-        lf.Frame(model, tokenizer())
-    assert model.training
+def test_hybrid_reads_and_perturbs_the_native_decoder():
+    model = hf_model("qwen3_5", seed=39)
+    frame = fresh(model)
+    trace = frame.trace(TEXT)
+    logits_by_layer = trace.logits()
+    assert logits_by_layer.softmax(-1).topk(5).indices.shape == (L + 1, 5)
+    ids = frame._m.ids(TEXT)
+    with torch.no_grad():
+        native = _centred(model(ids, use_cache=False).logits)[0, -1]
+    torch.testing.assert_close(logits_by_layer[-1], native, rtol=1e-5, atol=1e-6)
+    first = frame.trace(TEXT, position=0).logits()
+    # float32 rounding across single-token replay and full-sequence readout
+    torch.testing.assert_close(first, first[-1].expand_as(first), rtol=1e-5, atol=2e-6)
+
+    layer, pos = 0, T - 1
+    state = trace[layer]
+    x = state.vector.detach().requires_grad_()
+
+    def replace(_module, args, kwargs):
+        key = "hidden_states"
+        h = (args[0] if args else kwargs[key]).clone()
+        h[0, pos] = x
+        return ((h, *args[1:]), kwargs) if args else (args, {**kwargs, key: h})
+
+    handle = model.model.layers[layer].register_forward_pre_hook(replace, with_kwargs=True)
+    try:
+        z = _centred(model(ids, use_cache=False).logits)[0, -1]
+        gradients = torch.stack([torch.autograd.grad(z[v], x, retain_graph=True)[0] for v in LABELS])
+        direction = torch.linspace(-.01, .02, len(x))
+        with torch.no_grad():
+            x.add_(direction)
+            moved = _centred(model(ids, use_cache=False).logits)[0, -1]
+    finally:
+        handle.remove()
+    torch.testing.assert_close(state.gradient(LABELS), gradients, rtol=1e-4, atol=2e-6)
+    torch.testing.assert_close((state + direction)[-1].logits(), moved, rtol=1e-4, atol=3e-6)
+    assert torch.isfinite(trace[1].ablate(part="attention")[-1].logits()).all()
+    with pytest.raises(ValueError, match="additive attention"):
+        trace[1].ablate(source=0)
 
 
 def test_weight_changes_refresh_the_head_caches(tmp_path):
@@ -236,7 +327,28 @@ def test_fixed_geometry_reuse_refreshes_only_changed_model_geometry(monkeypatch)
     torch.testing.assert_close(changed.a, f._m.output_scale*(weight-weight.mean(0)))
 
 
-def test_logits(frame):
+def test_factorized_head_preserves_the_centered_snapshot():
+    model = hf_model('llama').bfloat16()
+    frame = Frame(model, TOK)
+    frame._m.output_scale = .625
+    weight = model.lm_head.weight
+    expected = frame._m.output_scale * (weight.double() - frame._head_mean().double())
+    head = _head_geometry(frame)
+    x, c = expected[0], expected[:, 0]
+    ids = [3, 1, 3]
+    torch.testing.assert_close(head.read(x), expected @ x)
+    torch.testing.assert_close(head.read(x, ids), expected[ids] @ x)
+    torch.testing.assert_close(head.transpose(c), expected.T @ c)
+    torch.testing.assert_close(head.r.T @ head.r, expected.T @ expected)
+    with torch.no_grad():
+        weight[0, 0].add_(.25)
+    updated = _head_geometry(frame)
+    assert updated is not head
+    torch.testing.assert_close(head.rows(ids + [0]), expected[ids + [0]])
+    assert not torch.equal(updated.rows([0]), expected[[0]])
+
+
+def test_logits(frame, monkeypatch):
     """Readings match endpoint outputs and preserve label selection and determinism."""
     s = frame._states(TEXT)
     z = s.logits()
@@ -246,6 +358,8 @@ def test_logits(frame):
     kl = kl_of(s)
     assert kl[L].max() < 1e-5 and kl[:, 0].max() < 1e-5 and kl[1:L, 1:].min() > 1e-6
     assert torch.equal(frame._states(TEXT).logits(), z)
+    monkeypatch.setattr(S, "geometric_logits", lambda *args: pytest.fail("transported an empty label selection"))
+    assert s.logits([]).shape == (L + 1, T, 0)
 
 
 def test_logits_depend_on_the_state_alone(frame):
@@ -292,8 +406,23 @@ def test_gradient_is_the_models(frame, monkeypatch):
         if weight is frame._m.lm_head.weight:
             raise AssertionError('selected gradients must not evaluate the full vocabulary head')
         return linear(input, weight, bias)
-    monkeypatch.setattr(torch.nn.functional, 'linear', without_full_head)
-    torch.testing.assert_close(s0[1, T - 1].gradient([PARIS, CITY]), d)
+    with monkeypatch.context() as selected:
+        selected.setattr(torch.nn.functional, 'linear', without_full_head)
+        torch.testing.assert_close(s0[1, T - 1].gradient([PARIS, CITY]), d)
+
+    trace = frame.trace(TEXT, position=2)
+    trace = (trace[2] + .01 * trace[2].vector).at(-1)
+    labels = [PARIS, CITY]
+    separate = torch.stack([trace[l].gradient(labels) for l in trace.layers])
+    misses = []
+    replay = S.Prefix.__call__
+    def count(pre, k):
+        if k not in pre.kv:
+            misses.append(k)
+        return replay(pre, k)
+    monkeypatch.setattr(S.Prefix, "__call__", count)
+    torch.testing.assert_close(trace.gradient(labels), separate, atol=0, rtol=0)
+    assert misses == list(range(L))
 
 
 def test_bases_compose_the_state(frame):
@@ -561,7 +690,15 @@ def tiny_selection(rank_deficient=False):
     return f._states(torch.tensor([[1, 2, 3, 4]]))[-1, -1]
 
 
-def test_rank_deficient_head_is_explicitly_rejected():
+def test_unsupported_output_geometry_is_explicitly_rejected():
+    from conftest import COMMON
+    from transformers import Gemma2Config, Gemma2ForCausalLM
+
+    nonlinear = Gemma2ForCausalLM(Gemma2Config(**COMMON, head_dim=16, final_logit_softcapping=.05))
+    with pytest.raises(NotImplementedError, match='linear output head'):
+        lf.Frame(nonlinear, tokenizer())
+    assert nonlinear.training
+
     state = tiny_selection(rank_deficient=True)
     with pytest.raises(ValueError, match='full-column-rank centred head'):
         state.basis([1, 4])

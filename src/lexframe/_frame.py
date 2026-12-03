@@ -166,7 +166,7 @@ class _View:
         return self._selection.vector
 
     def logits(self, labels=None):
-        """Centered calibrated readings; None selects the whole vocabulary."""
+        """Geometric logits; None selects the whole vocabulary."""
         return self._selection.logits(labels)
 
     def gradient(self, labels):
@@ -299,7 +299,7 @@ class Frame:
         if path and os.path.exists(path):
             try:
                 cal = Calibration.load(path, self._m)
-            except (ValueError, KeyError):  # a calibration made by another version is made again
+            except (ValueError, KeyError):  # stale or invalid calibration statistics
                 cal = None
         if cal is None:
             cal = calibrate(self._m, batches, progress=settings["progress"])
@@ -334,12 +334,15 @@ class Frame:
         ids = m.ids(CHECK_TEXT if m.tokenizer is not None else torch.arange(8) % m.lm_head.weight.shape[0])
         hL, xs, _ = forward(m, ids)
         ref = logprobs(m, hL)
+        actual = torch.log_softmax(m.hf(input_ids=ids, use_cache=False, return_dict=True).logits.float(), -1)
+        output = kl(actual, ref).max()
         L = m.n_layers
         native = max(kl(ref, logprobs(m, h)).max() for h in run(m, xs, list(range(L)), chunk=self._chunk))
         first = read_expected(m, self.calibration, {l: xs[l][0, :1] for l in range(L)}, torch.zeros(1, dtype=torch.long, device=m.device),
-                              self._points())  # fmt: skip
+                              None)  # fmt: skip
         first = max(kl(ref[0, :1], r).max() for r in first.values())
-        result = {"visible_all_layers": float(native), "invisible_first_position": float(first)}
+        result = {"native_output": float(output), "visible_all_layers": float(native),
+                  "invisible_first_position": float(first)}
         result["ok"] = max(result.values()) < tol
         return result
 
@@ -417,9 +420,7 @@ FINGERPRINT_SAMPLES = 4096  # evenly spaced values of each parameter that the fi
 
 def fingerprint(m: Model, batches: list[torch.Tensor]) -> str:
     """Hash model configuration, sampled parameter bytes and calibration tokens."""
-    from . import __version__
-
-    h = hashlib.sha256(f"lexframe-{__version__}".encode())
+    h = hashlib.sha256(f"lexframe-{Calibration.FORMAT}".encode())
     h.update(m.hf.config.to_json_string(use_diff=False).encode())
     with torch.no_grad():
         for name, p in m.hf.named_parameters():

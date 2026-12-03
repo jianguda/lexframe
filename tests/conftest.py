@@ -36,16 +36,36 @@ MLA = dict(  # multi-head latent attention, whose key and value heads equal the 
     n_group=1,
     topk_group=1,
 )
+HYBRID = dict(
+    layer_types=["linear_attention", "full_attention"] * 2,
+    head_dim=16,
+    linear_num_key_heads=2,
+    linear_num_value_heads=4,
+    linear_key_head_dim=16,
+    linear_value_head_dim=16,
+    linear_conv_kernel_dim=4,
+)
+HYBRID_MOE = dict(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=32, shared_expert_intermediate_size=32)
 FAMILIES = {
     "smollm3": ("SmolLM3Config", dict(no_rope_layers=[1, 1, 1, 0], tie_word_embeddings=True)),
     "olmo3": ("Olmo3Config", dict(sliding_window=4)),
     "llama": ("LlamaConfig", {}),
     "qwen3": ("Qwen3Config", dict(head_dim=16)),
     "qwen3_moe": ("Qwen3MoeConfig", dict(head_dim=16, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=32)),
+    "qwen3_5": ("Qwen3_5TextConfig", dict(**HYBRID, tie_word_embeddings=True)),
+    "qwen3_5_moe": ("Qwen3_5MoeTextConfig", dict(**HYBRID, **HYBRID_MOE)),
+    "qwen3_next": ("Qwen3NextConfig", dict(**HYBRID, **HYBRID_MOE)),
+    "gpt2": ("GPT2Config", dict(n_embd=D, n_layer=L, n_head=4, n_positions=256)),
+    "gptj": ("GPTJConfig", dict(n_embd=D, n_layer=L, n_head=4, n_positions=256, rotary_dim=8)),
+    "gpt_neox": ("GPTNeoXConfig", {}),
+    "mamba": ("MambaConfig", dict(state_size=8, expand=2)),
     "mistral": ("MistralConfig", dict(sliding_window=4)),
     "gemma3": ("Gemma3TextConfig", dict(head_dim=16, sliding_window=4)),
     "phi3": ("Phi3Config", {}),
     "granite": ("GraniteConfig", dict(embedding_multiplier=2.0, residual_multiplier=0.5, logits_scaling=4.0)),
+    "granite_hybrid": ("GraniteMoeHybridConfig", dict(
+        layer_types=["mamba", "attention"] * (L // 2), mamba_n_heads=4, mamba_d_state=8, mamba_chunk_size=16,
+        num_local_experts=0, shared_intermediate_size=64, position_embedding_type="rope")),
     "gpt_oss": ("GptOssConfig", dict(head_dim=16, num_local_experts=4, num_experts_per_tok=2, sliding_window=4)),
     "deepseek_v2": ("DeepseekV2Config", MLA),
     "deepseek_v3": ("DeepseekV3Config", MLA),
@@ -67,7 +87,10 @@ def hf_model(kind, seed=0):
 
     name, extra = FAMILIES[kind]
     torch.manual_seed(seed)
-    cfg = getattr(transformers, name)(**{**COMMON, **extra})
+    config = getattr(transformers, name, None)
+    if config is None:
+        pytest.skip(f"{name} is unavailable in this Transformers version")
+    cfg = config(**{**COMMON, **extra})
     return transformers.AutoModelForCausalLM.from_config(cfg, dtype=torch.float32)
 
 

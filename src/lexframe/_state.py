@@ -8,48 +8,27 @@ import torch
 
 from ._model import final, label_id, logprobs, times_head
 from ._model import logits as logits_of
-from ._transport import Prefix, read_expected, step
+from ._transport import Prefix, geometric_logits, step
 
 
 @torch.no_grad()
 def expected(f, xs, LS, P, vs=None):
-    """Return calibrated centered logits."""
+    """Return the geometric logits at the requested states."""
     m, L = f._m, f._m.n_layers
+    if vs is not None and len(vs) == 0:
+        return torch.empty(len(LS), len(P), 0, device=m.device, dtype=torch.float32)
     cal = f.calibration
-    xi = f._points() if any(l < L for l in LS) else None
+    xi = f._points() if any(P) and any(l < L for l in LS) else None
     samples = f._settings["samples"]
-    n = max(1, f._rows // samples)
     Pt = torch.as_tensor(P, device=m.device)
     inner = [l for l in LS if l < L]
-    if len(inner) > 1:  # every layer below the output in one pass of the expected transport
-        nb = max(1, f._rows // (samples * len(inner)))
-        parts = {l: [] for l in inner}
-        for s in range(0, len(Pt), nb):
-            rows = Pt[s : s + nb]
-            r = read_expected(m, cal, {l: xs[l][0][rows] for l in inner}, rows, xi, vs)
-            for l in inner:
-                c = r[l]
-                parts[l].append((c - c.mean(-1, keepdim=True) if vs is None else c).detach().float())
-        done = {l: torch.cat(parts[l]) for l in inner}
-        LS = [l for l in LS if l >= L]
-    else:
-        done = {}
-    for l in LS:
-        h = xs[l][0]
-        cs = []
-        for s in range(0, len(Pt), n):
-            rows = Pt[s : s + n]
-            x = h[rows].float().to(h.dtype)
-            if l < L:
-                c = read_expected(m, cal, {l: x}, rows, xi, vs)[l]
-                if vs is None:
-                    c = c - c.mean(-1, keepdim=True)
-            else:
-                lp = logprobs(m, x)
-                c = (lp if vs is None else lp[:, vs]) - lp.mean(-1, keepdim=True)
-            cs.append(c.detach().float())
-        done[l] = torch.cat(cs)
-    return torch.stack([done[l] for l in sorted(done)])
+    n = max(1, f._rows // max(1, samples * len(inner)))
+    parts = {l: [] for l in LS}
+    for rows in Pt.split(n):
+        readings = geometric_logits(m, cal, {l: xs[l][0][rows] for l in LS}, rows, xi, vs)
+        for layer, c in readings.items():
+            parts[layer].append(c)
+    return torch.stack([torch.cat(parts[layer]) for layer in sorted(parts)])
 
 
 OUT_ROWS = 1 << 24  # floats of the cotangent rows of one batched backward pass to a layer
@@ -99,7 +78,8 @@ def gradients(f, xs, LS, P, vs, moves=None):
     s = float(m.output_scale)
 
     rows = (s * (W[vs].float() - f._head_mean()))[:, None].expand(-1, len(P), -1)  # [label, position, out]
-    return torch.stack([_pull(f, xs, l, P, rows, moves).permute(1, 0, 2) for l in LS])
+    prefix = Prefix(m, xs) if min(LS) < m.n_layers else None
+    return torch.stack([_pull(f, xs, l, P, rows, moves, prefix=prefix).permute(1, 0, 2) for l in LS])
 
 
 def jacobians(f, xs, l, P, moves=None, *, prefix=None):
@@ -215,6 +195,25 @@ def _tangential(lam, gv, Cv, radius):
     return step(b_.exp())
 
 
+def _steer_model(f, xs, layer, position, unit, moves, scores, others, prefix):
+    """Build the quadratic model of the KL change for this steering step."""
+    jacobian = jacobians(f, xs, layer, [position], moves, prefix=prefix)[0]
+    tangent = jacobian - (jacobian @ unit)[:, None] * unit
+    metric = tangent.T @ _fisher(f, scores, others) @ tangent
+    values, vectors = torch.linalg.eigh((metric + metric.T) / 2)
+    values = values.clamp_min(0)
+
+    def solve(normal, gradient, constraints, radius):
+        projected_normal = vectors.T @ normal
+        projected_gradient = vectors.T @ gradient
+        tangent = _tangential(values, projected_gradient + values * projected_normal, constraints @ vectors, radius)
+        step = projected_normal + tangent
+        predicted = float(-(projected_gradient @ step) - 0.5 * (values * step * step).sum())
+        return vectors @ step, predicted
+
+    return solve
+
+
 def _steer_one(f, xs, moves, X, l, t, vs, w, tol):
     """Steer one state; return the moved state and relative target error."""
     m = f._m
@@ -253,22 +252,21 @@ def _steer_one(f, xs, moves, X, l, t, vs, w, tol):
     run_ = run_with(x)
     z = logits(run_)
     D, e, rem, err = state_of(z)
-    radius, lin, fresh = None, None, False
+    radius, solve, fresh = None, None, False
+    prefix = None
     while True:
-        if lin is None:  # J and M at the moved state: the suffix Jacobian and the others' Fisher metric
-            J = jacobians(f, run_, l, [t], moves)
-            u = x[t] / r
-            J = J[0] - (J[0] @ u)[:, None] * u  # [out, in], orthogonal to the state: a rotation
-            Mx = J.T @ _fisher(f, z, others) @ J
-            lam, Vm = torch.linalg.eigh((Mx + Mx.T) / 2)
-            lam = lam.clamp_min(0)
-            lin, fresh = True, True
-        # one batched backward pass at the moved state: the labels' gradients and D's gradient
+        # separate prefix caches for the original trace and replayed trials
+        if l < L and (prefix is None or (prefix.xs is xs) != (run_ is xs)):
+            prefix = Prefix(m, run_)
+        u = x[t] / r
+        if solve is None:
+            solve = _steer_model(f, run_, l, t, u, moves, z, others, prefix)
+            fresh = True
+        # joint backward pass for target logits and untargeted KL
         lab_rows = s * (W[vs].float() - f._head_mean())  # the labels' centred logits
         d_row = s * times_head(m, e)  # sum over the others of (q - q0)_v times their logits' covectors
         rows = torch.cat([lab_rows, d_row[None]])[:, None]
-        G = _pull(f, run_, l, [t], rows, moves)[:, 0]
-        u = x[t] / r
+        G = _pull(f, run_, l, [t], rows, moves, prefix=prefix)[:, 0]
         G = G - (G @ u)[:, None] * u
         k = len(vs)
         R, g = G[:k], G[k]
@@ -279,11 +277,8 @@ def _steer_one(f, xs, moves, X, l, t, vs, w, tol):
             radius = min(float(n_.norm()), r)  # the scale of the problem: the shortest rotation's length
         if float(n_.norm()) > ZETA * radius:
             n_ = n_ * (ZETA * radius / float(n_.norm()))
-        nv, gv = Vm.T @ n_, Vm.T @ g
-        tv = _tangential(lam, gv + lam * nv, torch.cat([u[None], R]) @ Vm, max(radius * radius - float(n_ @ n_), 0.0) ** 0.5)
-        dv = nv + tv
-        d = Vm @ dv
-        pred_D = float(-(gv @ dv) - 0.5 * (lam * dv * dv).sum())  # D's predicted decrease, to second order
+        limit = max(radius * radius - float(n_ @ n_), 0.0) ** 0.5
+        d, pred_D = solve(n_, g, torch.cat([u[None], R]), limit)
         pred_c = float(rj.norm() - (rj - R @ d).norm())
         if err <= tol and pred_D <= tol * D:
             break  # the change made, and the others as still as the model can tell
@@ -304,7 +299,7 @@ def _steer_one(f, xs, moves, X, l, t, vs, w, tol):
             if fresh:
                 radius /= 4
             else:
-                lin = None  # the model disappoints with an older J: take J and M again before shrinking
+                solve = None  # fresh linearization before shrinking the trial radius
         elif ratio > HIGH and float(d.norm()) >= radius * (1 - EPS**0.5):
             radius = min(2 * radius, r)
         if ared > 0 and pred > 0:  # taken
