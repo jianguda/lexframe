@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import torch
 
 from . import _state as S
-from ._model import _tensor_key, label_id
+from ._model import _tensor_key, cacheable, final, label_id
 
 
 class HeadGeometry:
@@ -64,6 +64,8 @@ class HeadGeometry:
         return out
 
 
+@torch.inference_mode(False)
+@torch.no_grad()
 def _head_geometry(frame):
     """Cache a head snapshot and its factorization until parameters change."""
     model = frame._m
@@ -166,12 +168,30 @@ def native_metric_chol(frame, head):
         raise NotImplementedError('native value basis supports RMSNorm, torch.nn.LayerNorm or Identity')
     if norm.weight is None:
         return head.r.T
+    return norm_reference_chol(head.r.T, _gain(norm))
+
+
+def _gain(norm):
+    name = type(norm).__name__
     gain = norm.weight.float()
     # implicit unit offset in zero-centered RMSNorm gains
     if name in ("GemmaRMSNorm", "Gemma2RMSNorm", "Gemma3RMSNorm",
                 "Qwen3_5RMSNorm", "Qwen3_5MoeRMSNorm", "Qwen3NextRMSNorm"):
         gain = 1 + gain
-    return norm_reference_chol(head.r.T, gain)
+    return gain
+
+
+def _endpoint_slope(m, layer, g):
+    # R annihilates the rank-one derivative of the RMS denominator
+    if layer != m.n_layers or getattr(m.lm_head, 'bias', None) is not None:
+        return None
+    norm = m.final_norm
+    if 'RMSNorm' not in type(norm).__name__ or norm.weight is None or not cacheable(norm):
+        return None
+    eps = getattr(norm, 'variance_epsilon', getattr(norm, 'eps', None))
+    if eps is None:
+        return None
+    return _gain(norm).double() / (g.x.square().mean() + eps).sqrt()
 
 
 @torch.no_grad()
@@ -185,10 +205,9 @@ def _head_and_metric(frame):
 
 def _prepare(state):
     f = state._frame
-    f._ready(calibrated=min(state._layers) < f.num_layers)
+    state._ready(calibrated=min(state._layers) < f.num_layers)
     head, chol = _head_and_metric(f)
-    # reading batch shared with the logits path
-    readings = S.expected(f, state._xs, state._layers, state._positions)
+    readings = state._reading()
     return head, chol, readings
 
 
@@ -197,6 +216,26 @@ def _labels(state, labels):
         return None
     ids = [label_id(state._frame._m, value) for value in labels]
     return ids
+
+
+def _anchor_row(state, head, geometry):
+    """Reuse the vocabulary contraction for the same fixed reading."""
+    memo = state._memo
+    if memo is not None and "anchor_row" in memo:
+        return memo["anchor_row"]
+    row = head.transpose(geometry.c)
+    if memo is not None:
+        memo["anchor_row"] = row
+    return row
+
+
+def _projected_pullback(state, head, g, ids, layer, pos, prefix=None):
+    """Share the projected label derivatives between basis and projection."""
+    def pull(labels):
+        rows = head.rows(labels) - (g.c[labels] / g.C)[:, None] * _anchor_row(state, head, g)
+        return S._pull(state._frame, state._xs, layer, [pos], rows[:, None], prefix=prefix)[:, 0]
+
+    return state._label_rows("project", ids, pull)
 
 
 def bases(state, labels):
@@ -209,21 +248,33 @@ def bases(state, labels):
                       device=head.r.device, dtype=torch.float32)
     selected = ids is not None and count < head.hidden
     prefix = S.Prefix(f._m, state._xs)
-    for li, layer in enumerate(state._layers):
-        for pi, pos in enumerate(state._positions):
+    for pi, pos in enumerate(state._positions):
+        transports = None
+        for li in reversed(range(len(state._layers))):
+            layer = state._layers[li]
             geometry = NativeValueGeometry(state._xs[layer][0, pos].detach().float(),
                                            readings[li, pi], metric_chol)
             if not count:
                 continue
+            slope = _endpoint_slope(f._m, layer, geometry)
             if selected:
-                radial = geometry.c[ids] / geometry.C
-                cotangents = head.rows(ids) - radial[:, None] * head.transpose(geometry.c)
-                pulled = S._pull(f, state._xs, layer, [pos], cotangents[:, None],
-                                 state._moves, prefix=prefix)
-                out[li, pi] = geometry._synthesize(radial, pulled[:, 0])
+                def synthesize(labels):
+                    radial = geometry.c[labels] / geometry.C
+                    if slope is None:
+                        pulled = _projected_pullback(state, head, geometry, labels, layer, pos, prefix)
+                    else:
+                        pulled = (head.rows(labels) - radial[:, None] * _anchor_row(state, head, geometry)) * slope
+                    return geometry._synthesize(radial, pulled).float()
+                out[li, pi] = state._label_rows("basis", ids, synthesize)
             else:
-                transport = S.jacobians(f, state._xs, layer, [pos], state._moves, prefix=prefix)
-                _write_basis(out[li, pi], geometry, head, transport[0], ids)
+                if slope is not None:
+                    transport = torch.diag(slope)
+                else:
+                    # one backward sweep from the deepest requested non-analytic layer
+                    if transports is None:
+                        transports = S._jacobians(f, state._xs, state._layers[:li + 1], [pos], prefix)
+                    transport = next(transports)[0]
+                _write_basis(out[li, pi], geometry, head, transport, ids)
     return state._shape(out)
 
 
@@ -260,37 +311,45 @@ def compose(state, coefficients):
         for start in range(0, len(ids), head.chunk_size):
             stop = start + head.chunk_size
             rows = rows + a[start:stop] @ head.rows(ids[start:stop])
-        rows = rows - radial * head.transpose(g.c)
+        rows = rows - radial * _anchor_row(state, head, g)
     else:
         a = _tensor(coefficients, g.x, head.vocabulary, 'coefficients')
         radial = (a @ g.c) / g.C
         rows = head.transpose(a - radial[..., None] * g.c)
     if not rows.numel():
         return rows.float()
+    slope = _endpoint_slope(state._frame._m, state._layers[0], g)
+    if slope is not None:
+        return g._synthesize(radial, rows * slope).float()
     pulled = S._pull(state._frame, state._xs, state._layers[0], state._positions,
-                     rows.reshape(-1, head.hidden)[:, None], state._moves)
+                     rows.reshape(-1, head.hidden)[:, None])
     return g._synthesize(radial, pulled[:, 0].reshape(rows.shape)).float()
 
 
 def _fixed_jvp(state, directions):
-    layer = state._layers[0]
-    x = state._xs[layer][:, state._positions].detach()
-    if layer == state._frame.num_layers:
-        x = x.float()
-    suffix = S._columns(state._frame, state._xs, layer, state._positions, state._moves)
+    """Transpose the same fixed-context pullback for every direction at this state."""
+    frame, xs, layer, positions = state._frame, state._xs, state._layers[0], state._positions
+    m = frame._m
+    rows = directions.reshape(-1, 1, 1, m.hidden_dim)
     create_graph = torch.is_grad_enabled() and directions.requires_grad
-    rows = directions.reshape(-1, *x.shape).to(x.dtype)
-    if len(rows) == 1:
-        _, tangent = torch.autograd.functional.jvp(suffix, x, rows[0], create_graph=create_graph)
-        return tangent.reshape(directions.shape).double()
+    prefix = S.Prefix(m, xs)
+    if not create_graph and prefix.large_replay(layer, positions) and cacheable(m.hf):
+        tangents = []
+        for tangent in rows:
+            for k in range(layer, m.n_layers):
+                def advance(h, k=k):
+                    return S.step(m, k, h, prefix, positions)
+                x = xs[k][:, positions]
+                _, tangent = torch.autograd.functional.jvp(advance, x, tangent.to(x))
+            x = xs[-1][:, positions].float()
+            _, tangent = torch.autograd.functional.jvp(lambda h: final(m, h), x, tangent.float())
+            tangents.append(tangent)
+        return torch.stack(tangents).reshape(directions.shape).double()
     with torch.enable_grad():
-        x.requires_grad_(True)
-        y = suffix(x)
-        cotangent = torch.zeros_like(y, requires_grad=True)
-        pulled, = torch.autograd.grad(y, x, cotangent, create_graph=True)
-        # one backward graph for all projection directions
-        tangents = [torch.autograd.grad(pulled, cotangent, h, retain_graph=True, create_graph=create_graph)[0][0, 0]
-                    for h in rows]
+        cotangent = torch.zeros(1, 1, m.hidden_dim, device=m.device, requires_grad=True)
+        pulled = S._pull(frame, xs, layer, positions, cotangent, prefix=prefix)
+        tangents = [torch.autograd.grad(pulled, cotangent, h.to(pulled), retain_graph=True,
+                                        create_graph=create_graph)[0] for h in rows]
     return torch.stack(tangents).reshape(directions.shape).double()
 
 
@@ -305,16 +364,23 @@ def project(state, hidden, labels=None):
     if not h.numel() or (ids is not None and not ids):
         return (h.sum(-1, keepdim=True) * c).float()
     radial_reading = (radial / g.radius)[..., None] * c
-    if ids is not None and len(ids) < qh.numel() // head.hidden:
-        rows = head.rows(ids) - g.v[ids, None] * head.transpose(g.v)
-        pulled = S._pull(state._frame, state._xs, state._layers[0], state._positions,
-                         rows[:, None], state._moves)[:, 0]
+    slope = _endpoint_slope(state._frame._m, state._layers[0], g)
+    if slope is None and ids is not None and len(ids) < qh.numel() // head.hidden:
+        pulled = _projected_pullback(state, head, g, ids, state._layers[0], state._positions[0])
         return (radial_reading + qh @ pulled.double().T).float()
-    t = _fixed_jvp(state, qh)
+    memo = state._memo if not qh.requires_grad and qh.numel() <= S.OUT_ROWS else None
+    previous = memo.get('push') if memo is not None else None
+    if slope is not None:
+        t = qh * slope
+    elif previous is not None and torch.equal(previous[0], qh.contiguous().view(torch.uint8)):
+        t = previous[1]
+    else:
+        t = _fixed_jvp(state, qh)
+        if memo is not None:
+            memo['push'] = qh.contiguous().view(torch.uint8).clone(), t.detach()
     response = head.read(t, ids)
-    along_c = t @ head.transpose(g.v)
-    direction = g.v if ids is None else g.v[ids]
-    return (radial_reading + response - along_c[..., None] * direction).float()
+    along_c = t @ _anchor_row(state, head, g)
+    return (radial_reading + response - along_c[..., None] * (c / g.C)).float()
 
 
 def _covector_parts(x, covectors, chol):
@@ -357,7 +423,7 @@ def gradient_responses(state, covectors, labels=None):
 def _angular_transport(state, head, chol, radius, unit):
     """The native angular operator in the output head's orthonormal coordinates."""
     layer = state._layers[0]
-    transport = S.jacobians(state._frame, state._xs, layer, state._positions, state._moves)[0]
+    transport = S.jacobians(state._frame, state._xs, layer, state._positions)[0]
     reduced = torch.linalg.solve_triangular(chol, (head.r @ transport.double()).T, upper=False).T
     return radius * (reduced - (reduced @ unit)[:, None] * unit)
 

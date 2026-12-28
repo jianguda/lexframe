@@ -1,11 +1,11 @@
 import os
 
-import numpy as np
 import pytest
 import torch
 
-from conftest import L, TEXT, TEXTS, hf_model, kl_of, tokenizer, top_of
+from conftest import L, TEXT, TEXTS, V, hf_model, tokenizer
 from lexframe import baselines as B
+from lexframe._model import kl, logprobs
 
 T = len(TEXT.split())
 TOK = tokenizer()
@@ -13,25 +13,29 @@ PARIS, LONDON = (TOK.convert_tokens_to_ids(w) for w in ("paris", "london"))
 
 
 def test_logit_lens(frame):
-    from lexframe._model import forward, logprobs
-
     lens = B.LogitLens(frame._m)
     s = lens.state(TEXT)
-    labels, probs = top_of(s, 3)
-    hL, xs, _ = forward(frame._m, frame._m.ids(TEXT))
-    want = logprobs(frame._m, xs[2][0]).topk(3, -1)
-    assert s.lens == "logit" and labels.shape == (L + 1, T, 3)
-    assert np.array_equal(labels[2], np.vectorize(lambda i: TOK.decode([int(i)]))(want.indices.cpu().numpy()))
-    assert np.allclose(probs[2], want.values.exp().cpu().numpy(), atol=1e-6)
-    assert np.allclose(kl_of(s)[L], 0, atol=1e-5) and np.array_equal(labels[L], top_of(frame._states(TEXT)[L], 3)[0])
-    out = frame._states(TEXT)[L]
-    assert torch.allclose(lens.state(TEXT)[L].logits([PARIS, LONDON]), out.logits([PARIS, LONDON]), atol=1e-5)
-    assert torch.allclose(lens.state(TEXT)[L].gradient([PARIS]), out.gradient([PARIS]), atol=1e-5)
+    states = frame._states(TEXT)
+    z = s.logits()
+    assert s.lens == "logit" and z.shape == (L + 1, T, V)
+    torch.testing.assert_close(z[2].log_softmax(-1), logprobs(frame._m, states[2].vector))
+    torch.testing.assert_close(z[L], states[L].logits())
+    torch.testing.assert_close(s[L].logits([PARIS, LONDON]), z[L][:, [PARIS, LONDON]], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(s[L].gradient([PARIS]), states[L].gradient([PARIS]), atol=1e-5, rtol=1e-5)
     assert s.logits([]).shape == (L+1, T, 0)
     assert s.gradient([]).shape == (L+1, T, 0, frame._m.hidden_dim)
     r = s.gradient([PARIS, LONDON])
     assert r.shape == (L + 1, T, 2, frame._m.hidden_dim) and torch.isfinite(r).all()
     assert not hasattr(s, "basis") and not hasattr(s, "steer")
+
+    assert s[:, -1].positions == [T - 1]
+    torch.testing.assert_close(s[:, -1].logits(), z[:, -1])
+    assert s[:, [-1]].logits([PARIS]).shape == (L + 1, 1, 1)
+    assert s[:, [-1]].gradient([PARIS]).shape == (L + 1, 1, 1, frame._m.hidden_dim)
+    assert s[2].layers == [2] and torch.equal(s[2].vector, s.vector[2])
+    assert s[2].logits([PARIS]).shape == (T, 1)
+    with pytest.raises(ValueError, match="one text"):
+        lens.state([TEXT, TEXT])
 
 
 @pytest.mark.parametrize('lens_type', [B.LogitLens, B.JacobianLens])
@@ -58,23 +62,20 @@ def test_jacobian_lens_matches_its_definition(frame):
     J = B._jacobian(m, ids, valid, dim_batch=8)
     assert torch.allclose(J, B._jacobian(m, ids, valid, dim_batch=3), atol=1e-5)
 
-    def last(layer, pos=None, delta=None):
+    def last(layer, pos, delta):
         out = []
 
         def pre(_m, args, kwargs):
-            if delta is None:
-                return None
             x = (args[0] if args else kwargs["hidden_states"]).clone()
             x[0, pos] += delta
             return ((x, *args[1:]), kwargs) if args else (args, {**kwargs, "hidden_states": x})
 
-        hk = m.layers[layer].register_forward_pre_hook(pre, with_kwargs=True)
-        ho = m.layers[-1].register_forward_hook(lambda _m, _i, o: out.append(o[0] if isinstance(o, tuple) else o))
-        try:
-            with torch.no_grad():
-                m.backbone(input_ids=ids, use_cache=False)
-        finally:
-            hk.remove(), ho.remove()
+        def capture(_module, _args, output):
+            out.append(output[0] if isinstance(output, tuple) else output)
+
+        with (torch.no_grad(), m.layers[layer].register_forward_pre_hook(pre, with_kwargs=True),
+              m.layers[-1].register_forward_hook(capture)):
+            m.backbone(input_ids=ids, use_cache=False)
         return out[0][0, valid].double().sum(0)
 
     for layer in (0, L - 1):
@@ -95,13 +96,14 @@ def test_jacobian_lens(frame, tmp_path, monkeypatch):
     assert f.jacobian.shape == (L, m.hidden_dim, m.hidden_dim) and f.jacobian.dtype == torch.float16
     assert torch.isfinite(f.jacobian).all()  # J_0 included: the embedding is read too
     s = f.state(TEXT)
-    labels, probs = top_of(s, 2)
-    kl = kl_of(s)
-    assert s.lens == "jacobian" and np.isfinite(probs).all() and np.isfinite(kl).all() and np.allclose(kl[L], 0, atol=1e-5)
+    z = s.logits()
+    assert s.lens == "jacobian" and torch.isfinite(z).all()
+    divergence = kl(logprobs(m, s[L].vector), z.log_softmax(-1))
+    assert torch.isfinite(divergence).all() and divergence[L].abs().max() < 1e-5
     assert torch.isfinite(s.gradient([PARIS])).all()
     again = B.JacobianLens(m).fit(TEXTS, size=4)
     assert len(os.listdir(tmp_path)) == 1 and torch.equal(again.jacobian, f.jacobian)
-    assert np.array_equal(top_of(again.state(TEXT), 2)[0], labels)
+    torch.testing.assert_close(again.state(TEXT).logits(), z)
 
     seqs = [s_[0] for s_ in B._sequences(m, TEXTS, limit=2)]
     one = B.JacobianLens(m).fit(seqs)
@@ -110,18 +112,3 @@ def test_jacobian_lens(frame, tmp_path, monkeypatch):
     monkeypatch.setenv("LEXFRAME_CACHE", str(tmp_path / "rows"))  # a fresh cache: the rows are fitted, not loaded
     rows = B.JacobianLens(m).fit([torch.stack(seqs)])
     assert len(os.listdir(tmp_path / "rows")) == 1 and torch.equal(rows.jacobian, one.jacobian)
-
-
-def test_lens_positions(frame):
-    lens = B.LogitLens(frame._m)
-    s = lens.state(TEXT)
-    last = s[:, -1]
-    whole = top_of(s, 2)[0]
-    assert last.positions == [T - 1] and np.array_equal(top_of(last, 2)[0], whole[:, -1])
-    kept = s[:, [-1]]
-    assert kept.logits([PARIS]).shape == (L + 1, 1, 1) and kept.gradient([PARIS]).shape[-1] == frame._m.hidden_dim
-    with pytest.raises(ValueError, match="one text"):
-        lens.state([TEXT, TEXT])
-    one = s[2]
-    assert top_of(one, 1)[0].shape == (T, 1) and one.logits([PARIS]).shape == (T, 1)
-    assert one.layers == [2] and torch.equal(one.vector, s.vector[2])

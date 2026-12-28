@@ -311,14 +311,21 @@ def block(m: Model, k: int, x: torch.Tensor, read: Callable) -> torch.Tensor:
 HEAD_ROWS = 1 << 14  # rows of the output head cast to float32 at once
 
 
+def _norm_key(norm):
+    return id(norm), getattr(norm, "eps", None), getattr(norm, "variance_epsilon", None)
+
+
 def final(m: Model, h: torch.Tensor) -> torch.Tensor:
     """The final norm's output, in float32: the body runs in the model's precision, its readout in float32."""
     norm = m.final_norm
     if any(p.dtype != torch.float32 for p in getattr(norm, "parameters", lambda: [])()):
-        key = (id(norm), tuple(_tensor_key(t) for t in (*norm.parameters(), *norm.buffers())),
-               getattr(norm, "eps", None), getattr(norm, "variance_epsilon", None))
+        if not cacheable(norm):
+            return copy.deepcopy(norm).float()(h.float()).float()
+        key = (_norm_key(norm), tuple(_tensor_key(t) for t in (*norm.parameters(), *norm.buffers())))
         if m.out.get("norm_key") != key:
-            m.out["norm"] = copy.deepcopy(norm).float()
+            # later gradient queries may reuse this copy
+            with torch.inference_mode(False):
+                m.out["norm"] = copy.deepcopy(norm).float()
             m.out["norm_key"] = key
         norm = m.out["norm"]
     return norm(h.float()).float()
@@ -370,7 +377,7 @@ def head(m: Model, nu: torch.Tensor) -> torch.Tensor:
         z = torch.cat(rows, -1)
         if b is not None:
             z = z + b.float()
-    return z * m.output_scale
+    return z if m.output_scale == 1.0 else z * m.output_scale
 
 
 def times_head(m: Model, a: torch.Tensor) -> torch.Tensor:
@@ -390,18 +397,29 @@ def logprobs(m: Model, h: torch.Tensor) -> torch.Tensor:
 def kl(lp: torch.Tensor, lq: torch.Tensor) -> torch.Tensor:
     """Compute KL(p || q) from log-probabilities accurately for small divergences."""
     p = lp.exp()
-    naive = (p * (lp - lq)).sum(-1)
     d = torch.where(p > 0, lq - lp, torch.zeros_like(lp))
+    naive = -(p * d).sum(-1)
     dc = d - (p * d).sum(-1, keepdim=True)
     fixed = -(p * (dc - torch.log1p((p * torch.expm1(dc)).sum(-1, keepdim=True)))).sum(-1)
     return torch.where(torch.isfinite(fixed), fixed, naive)
+
+
+def cacheable(module):
+    """Only reuse native evaluations of unmodified modules in inference."""
+    hooks = torch.nn.modules.module
+    if hooks._global_forward_pre_hooks or hooks._global_forward_hooks or hooks._global_backward_hooks or hooks._global_backward_pre_hooks:
+        return False
+    return not (any(m.training or m._forward_pre_hooks or m._forward_hooks or m._backward_pre_hooks
+                    or m._backward_hooks or "forward" in vars(m) for m in module.modules())
+                or any(p.requires_grad or torch.is_inference(p) for p in module.parameters()))
 
 
 def _tensor_key(value):
     """Identity and normal PyTorch mutation version, without reading tensor data."""
     if value is None:
         return None
-    return (id(value), value.data_ptr(), value._version, value.shape, value.stride(), value.dtype, value.device)
+    version = None if torch.is_inference(value) else value._version
+    return (id(value), value.data_ptr(), version, value.shape, value.stride(), value.dtype, value.device)
 
 
 

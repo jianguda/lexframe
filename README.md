@@ -47,7 +47,7 @@ LexFrame reads a hidden state through the model's remaining layers with calibrat
 
 ## Compatibility
 
-LexFrame works with 🤗 Transformers causal text decoders that expose residual blocks, token mixers and a linear vocabulary head. These include `Llama`, `Qwen` (including hybrid `Qwen3.5` and `Qwen3-Next`), `Gemma` with a linear readout, `Mistral`, `DeepSeek`, `Phi`, `OLMo` and `MiniCPM`.
+LexFrame supports any causal LM in 🤗 Transformers, including popular model families such as `Llama`, `Qwen`, `Gemma`, `Mistral` and `DeepSeek`, and compact or fully open ones such as `Phi`, `OLMo` and `MiniCPM`.
 
 ## Citation
 

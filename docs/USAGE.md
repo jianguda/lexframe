@@ -1,20 +1,32 @@
 # Usage
 
-`Frame` holds a loaded Hugging Face causal LM and its
-calibration. A `Trace` follows one token position across layers; a `State` selects one layer at that position.
+`Frame` holds a loaded Hugging Face causal LM and its calibration. A `Trace` follows one token position
+across layers. A `State` selects one layer at that position.
 
 | Frame member | Result |
 |---|---|
-| `Frame(model, tokenizer=None)` | Wrap the loaded model; a tokenizer is required for text inputs and string labels |
-| `frame.config(...)` | Update calibration settings and return the Frame |
-| `frame.calibrate(texts)` | Calibrate on unlabelled strings or batches of token-ID tensors; return the Frame |
+| `Frame(model, tokenizer=None)` | Wrap the model. Supply a tokenizer for text inputs and string labels |
+| `frame.config(...)` | Update calibration settings and return the frame |
+| `frame.calibrate(texts)` | Calibrate on unlabelled strings or batches of token IDs and return the frame |
 | `frame.trace(text, position=-1)` | Run one string or token-ID sequence and follow the selected position |
-| `frame.num_layers` | Number of model blocks; this index is the final native state |
+| `frame.num_layers` | Number of model blocks and index of the final state |
 
-Set the position once in `frame.trace`; negative indices count from the end. `trace[layer]` gives a State.
-`trace[slice]` or `trace[[indices]]` gives a Trace, with layers in increasing order and without duplicates.
-Indices address the current selection; layer 0 is the embedding. `trace.layers` and `trace.position` report the selected indices.
-`trace.at(position)` follows another token in the same run, retaining selected layers and previous interventions without another forward pass.
+```python
+import torch
+import lexframe as lf
+
+frame = lf.Frame(model, tokenizer).calibrate(texts)
+text = "The Eiffel Tower is located in the city of"
+trace = frame.trace(text)
+labels = trace[-1].logits().topk(2).indices.tolist()
+scores = trace.logits(labels)
+```
+
+`frame.trace` follows the last token by default. Negative indices count from the end.
+`trace[layer]` gives a State. `trace[1:4]` or `trace[[1, 3]]` gives a Trace. List indices must be strictly increasing.
+Indices address the current selection. Layer 0 is the embedding in a full trace.
+`trace.layers` and `trace.position` report the selected indices.
+`trace.at(position)` follows another token in the same run and keeps the selected layers and previous interventions.
 All hidden vectors, including the final layer's, are before final normalization.
 
 | State member | Result |
@@ -25,45 +37,45 @@ All hidden vectors, including the final layer's, are before final normalization.
 | `basis(labels=None)` | Native label basis vectors `[label, hidden]` |
 | `compose(coefficients)` | Combine `[..., vocabulary]` label weights into `[..., hidden]` vectors |
 | `project(hidden, labels=None)` | Read `[..., hidden]` vectors in this State's frame, returning `[..., label]` |
-| `gradient(labels)` | True centered-output-logit derivatives `[label, hidden]`, with context fixed |
-| `steer({label: change})` | Target changes in centered output logits; return a Trace |
-| `ablate(part="all", source=None)` | Remove a block, sublayer or source contribution; return a Trace |
+| `gradient(labels)` | Derivatives of centered output logits `[label, hidden]` with context fixed |
+| `steer({label: change})` | Target changes in centered output logits and return a Trace |
+| `ablate(part="all", source=None)` | Remove a block, sublayer or source contribution and return a Trace |
 | `state + delta`, `state - delta` | Add or subtract a hidden-vector change and return a Trace |
 
-Trace exposes `vector`, `logits`, `gradient` and `basis` with a leading layer axis. Select one State for composition,
-projection or intervention. Labels are nonnegative token IDs or strings identifying one vocabulary entry; multi-token labels
-are refused. `None` selects the full vocabulary for readings, bases and projections; `gradient` requires explicit labels.
-An empty label list gives an empty label axis. The last axis contains labels: `logits().softmax(-1)` gives vocabulary probabilities;
-applying softmax to selected labels renormalizes over that subset.
+A Trace exposes `vector`, `logits`, `gradient` and `basis` with a leading layer axis. Select one State for
+composition, projection or intervention. Labels are nonnegative token IDs or strings that each encode one token.
+Omit `labels` to read the full vocabulary with `logits`, `basis` and `project`. `gradient` requires explicit labels.
+Use `trace.logits().softmax(-1)` for vocabulary probabilities. Applying softmax to selected labels
+renormalizes over that subset.
 
-`basis` returns label vectors; `compose` combines them; `project` reads hidden vectors in the same State's frame.
-A label's vector is independent of which other labels are requested. `compose` accepts dense vocabulary weights or a sparse
-`{label: scalar}` mapping. `compose` and `project` keep the State fixed and preserve gradients with respect to their inputs.
-They support leading batch dimensions, so several hidden components can be read together. For a complete Trace,
-read the previous state and a block's write in the same frame:
+`basis` returns the vectors for the requested labels. `compose` combines them using dense vocabulary weights
+or a sparse `{label: scalar}` mapping. `project` reads hidden vectors in the same state's frame.
+Both operations preserve leading batch dimensions and gradients with respect to their inputs.
+
+For example, project the previous state and the block's write together. Their readings sum to `state.logits(labels)`.
 
 ```python
-state = trace[16]
-previous = trace[15].vector
+state = trace[1]
+previous = trace[state.layer - 1].vector
 write = state.vector - previous
-contributions = state.project(torch.stack([previous, write]), labels)
-contributions.sum(0)  # state.logits(labels), up to rounding
+parts = state.project(torch.stack([previous, write]), labels)
+direction = state.compose({labels[0]: 1.0, labels[1]: -1.0})
+restored = state.compose(state.logits())
 ```
 
-These are additive readings, not causal effects. A coefficient vector need not survive `project(compose(coefficients))`.
-Split the write in the fixed output metric using the full vocabulary for `beta`. Compare its readings and true responses.
+To split the write into angular and radial components, compute `beta` over the full vocabulary.
+Compare each component's reading with its first-order effect on the output.
 
 ```python
-c = state.logits().double()
-beta = (c @ state.project(write).double()) / c.square().sum()
-radial = beta * state.vector.double()
-components = torch.stack((write.double() - radial, radial))
+c = state.logits()
+beta = (c @ state.project(write)) / c.square().sum()
+radial = beta * state.vector
+components = torch.stack((write - radial, radial))
 readings = state.project(components, labels)
-responses = components @ state.gradient(labels).double().T
+responses = components @ state.gradient(labels).T
 ```
 
-The angular and radial rows sum to the full-write projection and true derivative in their respective results. Subtract two
-label entries to get a candidate logit difference. Compare the start and midpoint estimates with the actual write removal.
+Compare the initial and midpoint estimates with the actual effect of removing the write.
 
 ```python
 delta = -write
@@ -74,57 +86,40 @@ moved = state + delta
 observed = moved[-1].logits(labels) - trace[-1].logits(labels)
 ```
 
-The walkthrough follows the radial write through the actual suffix using one backward pass and one JVP per block. The angular
-contributions and final radial remainder sum to the starting state's true radial response. Check the sum in FP32 with a
-centered finite difference.
+Interventions return all layers at the same token position. You can select another state from the returned trace
+and intervene again. Previous moves stay in effect. For a change at an earlier token, compare
+`moved.at(-1)[-1].logits(labels)` with `trace.at(-1)[-1].logits(labels)` to check the effect on the last token.
 
-```python
-eps = 0.02
-plus = (state + eps * radial)[-1].logits(labels).double()
-minus = (state - eps * radial)[-1].logits(labels).double()
-change = plus - minus
-finite_response = (change[0] - change[1]) / (2 * eps)
-```
+`state.steer({labels[0]: -0.1, labels[1]: 0.1})` requests changes in centered output logits.
+Steering keeps the Euclidean state norm fixed and minimizes KL among untargeted labels.
+If the solver warns that a target fell outside the 2% tolerance, check the returned trace for the achieved changes.
 
-Interventions return all layers at the same token position. Previous moves remain in effect, and another layer can be selected
-from the returned Trace for a further intervention. Other positions at the changed layer stay fixed; later causal states may change.
-For a move made from an already moved State, measure the difference against that run's final logits.
+At layer `k`, `state.ablate()` removes the write of block `k-1`. Layer 0 has no preceding block.
+Use `part="attention"` or `part="mlp"` to remove a single contribution. For recurrent layers, `"attention"`
+removes the mixer write. To remove one token's attention contribution, leave `part` at its default and pass
+`source`. Negative indices count back through the visible prefix, so `source=-1` selects the current token.
+Source ablation requires attention weights and an output projection that reconstruct the write by source.
 
-`steer` requests changes in centered logits, not probabilities. It keeps the Euclidean state norm and minimizes KL change among
-untargeted output labels. The target tolerance is 2%; unreachable targets may stop short with a warning. Inspect the returned
-output to measure what was achieved. An empty or all-zero request leaves the run unchanged.
-
-At State layer `k`, `ablate()` removes block `k-1`'s write; layer 0 has no preceding block. `part` can be `all`, `attention` or `mlp`.
-`source` selects one source token's attention contribution and requires accessible attention weights and an `o_proj` output
-projection. Negative source indices count backward through the visible prefix, with `-1` selecting the current token.
-Source ablation is refused when those do not reconstruct the attention write, as with unsupported attention sinks.
-
-Configure calibration before calling `calibrate`:
+Call `frame.config(...)` before `calibrate` to change these settings.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `samples` | 64 | Integration points for logits; more points improve accuracy at proportional cost |
-| `size` | 1024 | Calibration sequences |
-| `length` | 256 | Tokens per calibration sequence |
-| `cache` | `$LEXFRAME_CACHE` or `~/.cache/lexframe` | Calibration folder; `None` disables disk caching |
-| `progress` | True | Show calibration progress |
+| `samples` | 64 | Paths averaged per reading |
+| `size` | 1024 | Sequences sampled from texts |
+| `length` | 256 | Tokens per sampled sequence |
+| `cache` | `$LEXFRAME_CACHE` or `~/.cache/lexframe` | Set a folder or use `None` to disable caching |
+| `progress` | `True` | Show calibration progress |
 
-Calibration samples blocks across the supplied texts, so pass a representative corpus. Positions beyond `length` use statistics
-from the last positions seen. Calibrations are cached and reused for matching model weights and data.
-Intermediate logits and bases require calibration; true gradients, interventions and final-layer readings/bases do not.
-After changing model weights, recalibrate and create new traces.
+Supply a representative corpus with enough text for at least one sequence of `length` tokens.
+Positions beyond the calibration range use the last available position offset.
+Matching weights and data reuse the cached fit. To extend a corpus of token IDs, pass the original batches
+followed by the new batches to the same frame. After editing weights, recalibrate and create fresh traces.
 
-Readings are deterministic at fixed settings. More selected layers and integration points increase reading cost;
-a full-vocabulary basis uses `4 × vocabulary × hidden` bytes per State for the result alone. Request selected labels or use
-`compose`/`project` when the full basis is unnecessary. Results are float32, but derivatives retain the model body's precision;
-equivalent basis, composition and projection calculations can differ more with bf16/float16 bodies. Use a float32 model when
-checking these identities closely. Basis operations require CPU or CUDA, final RMSNorm,
-LayerNorm or Identity, a full-column-rank centered output head, nonzero normalization gains, and nonzero state and reading.
-Final-logit softcapping is unsupported.
-Calibration checks native logits. For recurrent mixers such as Qwen3.5's Gated DeltaNet, `ablate(part="attention")`
-removes the full mixer write.
+Gradients, interventions, final-layer readings and readings at position zero work without calibration.
+Basis operations require a centered head of full column rank, nonzero normalization gains and a nonzero
+state and reading. Final-logit softcapping is unsupported.
 
-The optional lenses keep their own `[layer, position]` interface and return derivatives of lens readings:
+The optional lenses use `[layer, position]` indexing. Their gradients differentiate the lens readings.
 
 ```python
 from lexframe.baselines import LogitLens, JacobianLens
@@ -133,4 +128,4 @@ LogitLens(model, tokenizer).state(text)[:, -1].logits(labels)
 JacobianLens(model, tokenizer).fit(texts, size=100).state(text)[:, -1].logits(labels)
 ```
 
-The Jacobian lens requires a separate fit and can be expensive. Install `pip install "lexframe[demo]"` for example dependencies.
+See [Mechanism](MECHANISM.md) for the derivations and the [walkthrough](../examples/walkthrough.py) for a complete example.

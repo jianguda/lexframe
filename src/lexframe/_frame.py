@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
+import tempfile
 import warnings
 from typing import Iterable, Mapping, Sequence
 
@@ -12,8 +14,8 @@ import torch
 
 from . import _state as S
 from . import _ablate as AB
-from ._calibrate import Calibration, calibrate, spread
-from ._model import Model, _index, _tensor_key, forward, kl, label_id, logprobs, wrap
+from ._calibrate import Calibration, _Moments, _single_pass, calibrate, spread
+from ._model import Model, _index, _norm_key, _tensor_key, cacheable, forward, kl, label_id, logprobs, wrap
 from ._transport import innovations, points, read_expected, run
 
 Text = str | torch.Tensor
@@ -40,6 +42,7 @@ class _States:
         self._frame, self._ids, self._xs = frame, ids, xs
         self._layers, self._positions, self._squeeze = layers, positions, squeeze
         self._moves = moves or {}  # {layer: [1, T, hidden]}: the changes the moves made, added again whenever the run is carried
+        self._memo = self._memo_key = None
 
     def __getitem__(self, key) -> _States:
         keys = key if isinstance(key, tuple) else (key,)
@@ -71,17 +74,55 @@ class _States:
 
     def logits(self, labels: Sequence[Label] | None = None) -> torch.Tensor:
         f = self._frame
-        f._ready(calibrated=min(self._layers) < f.num_layers)
+        self._ready(calibrated=min(self._layers) < f.num_layers)
         vs = None if labels is None else torch.tensor([label_id(f._m, t) for t in labels], device=f._m.device, dtype=torch.long)
-        with torch.no_grad():
-            z = S.expected(f, self._xs, self._layers, self._positions, vs)
-        return self._shape(z)
+        z = self._reading(vs)
+        return self._shape(z.clone() if vs is None and self._memo is not None else z)
+
+    def _ready(self, calibrated):
+        f = self._frame
+        stamp = f._ready(calibrated and any(self._positions))
+        if not (all(self._squeeze) and not torch.is_inference_mode_enabled()
+                and not torch.is_autocast_enabled(f._m.device.type) and cacheable(f._m.hf)):
+            self._memo = self._memo_key = None
+            return
+        key = (stamp, tuple(_tensor_key(b) for b in f._m.hf.buffers()), _calibration_stamp(f.calibration),
+               f._settings["samples"], torch.get_float32_matmul_precision())
+        if key != self._memo_key:
+            self._memo_key, self._memo = key, {}
+
+    def _reading(self, vs=None):
+        if self._memo is None or (vs is not None and not len(vs)):
+            return S.expected(self._frame, self._xs, self._layers, self._positions, vs)
+        # even a single label needs the full vocabulary for centering
+        if "reading" not in self._memo:
+            self._memo["reading"] = S.expected(self._frame, self._xs, self._layers, self._positions)
+        value = self._memo["reading"]
+        return value if vs is None else value.index_select(-1, vs)
+
+    def _label_rows(self, name, ids, compute):
+        d = self._frame._m.hidden_dim
+        if self._memo is None or not 0 < len(ids) < d or len(ids) * d > S.OUT_ROWS:
+            return compute(ids)
+        order = sorted(range(len(ids)), key=ids.__getitem__)
+        key = tuple(ids[i] for i in order)
+        previous = self._memo.get(name)
+        if previous is None or previous[0] != key:
+            result = compute(ids)
+            self._memo[name] = key, result[order].detach()
+            return result
+        return previous[1][sorted(range(len(order)), key=order.__getitem__)]
 
     def gradient(self, labels: Sequence[Label]) -> torch.Tensor:
         f = self._frame
-        f._ready(calibrated=False)
-        vs = torch.tensor([label_id(f._m, t) for t in labels], device=f._m.device, dtype=torch.long)
-        return self._shape(S.gradients(f, self._xs, self._layers, self._positions, vs, self._moves))
+        self._ready(calibrated=False)
+        ids = [label_id(f._m, t) for t in labels]
+
+        def compute(labels):
+            vs = torch.tensor(labels, device=f._m.device, dtype=torch.long)
+            return self._shape(S.gradients(f, self._xs, self._layers, self._positions, vs))
+
+        return self._label_rows("gradient", ids, compute)
 
     def basis(self, labels: Sequence[Label] | None) -> torch.Tensor:
         """Float32 rows of the native S.T; label selection preserves the full-vocabulary definition."""
@@ -269,8 +310,8 @@ class Frame:
                 raise ValueError("samples must be a positive integer")
             self._settings["samples"], self._xi = samples, None
         if size is not None:
-            if not isinstance(size, int) or size < 2:
-                raise ValueError("size must be an integer of at least 2")
+            if not isinstance(size, int) or size < 1:
+                raise ValueError("size must be a positive integer")
             self._settings["size"] = size
         if length is not None:
             if not isinstance(length, int) or length < 2:
@@ -278,6 +319,8 @@ class Frame:
             self._settings["length"] = length
         if cache is not _UNSET:
             self._settings["cache"] = cache
+            if cache is None:
+                self._fit = None
         if progress is not None:
             self._settings["progress"] = bool(progress)
         return self
@@ -292,21 +335,51 @@ class Frame:
         """Fit and cache reading statistics on unlabelled texts, then check model reproduction."""
         settings = self._settings
         texts = _as_list(texts)
-        batches = texts if texts and isinstance(texts[0], torch.Tensor) else spread(self._m, texts, settings["size"], settings["length"])
+        m = self._m
+        explicit = bool(texts) and isinstance(texts[0], torch.Tensor)
+        batches = texts if explicit else spread(m, texts, settings["size"], settings["length"])
         folder = self._cache_folder()
-        path = None if folder is None else os.path.join(folder, fingerprint(self._m, batches) + ".pt")
+        if torch.is_autocast_enabled(m.device.type) or not cacheable(m.hf):
+            folder = None
+        keys = _fit_keys(m, batches) if folder is not None else None
+        prior, self._fit = getattr(self, "_fit", None), None
+        start = 0
+        bank = None
+        if keys and prior and prior[0] == _calibration_stamp(self.calibration):
+            old = prior[1]
+            if old[0] == keys[0]:
+                start = next((k for k in range(m.n_layers) if old[k + 1] != keys[k + 1]), m.n_layers)
+            if old[1:] == keys[1:] and keys[0][:len(old[0])] == old[0]:
+                bank = prior[2]
+        del prior
+        path = None if folder is None else os.path.join(folder, "pooled-" + _fingerprint(keys) + ".pt")
         cal = None
+        self._m.pe.clear()
+        self._m.out.clear()
+        self.__dict__.pop("_wbar", None)
+        self.__dict__.pop("_head_cache", None)
         if path and os.path.exists(path):
             try:
                 cal = Calibration.load(path, self._m)
             except (ValueError, KeyError):  # stale or invalid calibration statistics
                 cal = None
         if cal is None:
-            cal = calibrate(self._m, batches, progress=settings["progress"])
+            if (keys and not start and explicit
+                    and not torch.is_inference_mode_enabled() and _single_pass(m, batches)):
+                bank = bank or _Moments(m, single=True, retain=True)
+            else:
+                bank = None
+            cal = calibrate(m, batches, progress=settings["progress"], previous=self.calibration, start=start, bank=bank)
             if path:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                cal.save(path)
+                with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as tmp:
+                    staged = os.path.join(tmp, "calibration.pt")
+                    cal.save(staged)
+                    os.replace(staged, path)
+        if bank is not None and (bank.batches != len(batches) or bank.residuals is None):
+            bank = None
         self.calibration, self._xi = cal.to(self._m.device), None
+        self._fit = (_calibration_stamp(self.calibration), keys, bank) if keys is not None else None
         self._stamp = _stamp(self._m)
         self._identities = self._check(CHECK_TOL)
         if not self._identities["ok"]:
@@ -346,9 +419,9 @@ class Frame:
         result["ok"] = max(result.values()) < tol
         return result
 
-    def _ready(self, calibrated: bool = True) -> None:
+    def _ready(self, calibrated: bool = True) -> tuple:
         """Refresh the caches if the weights or the device changed; with calibrated=True, also require calibrate()."""
-        stamp = _stamp(self._m)
+        actual = stamp = _stamp(self._m)
         old = getattr(self, "_stamp", None)
         if old is not None:
             if stamp[2] != old[2]:  # the model moved to another device: its tensors are new, its weights are not
@@ -362,10 +435,11 @@ class Frame:
         self._stamp = stamp
         if self.calibration is None:
             if calibrated:
-                raise RuntimeError("call calibrate(texts) first: below the output, calibrated readings and value bases need calibration")
-            return
+                raise RuntimeError("call calibrate(texts) first for intermediate readings and bases after position zero")
+            return actual
         if self.calibration.ubar.device != self._m.device:
             self.calibration, self._xi = self.calibration.to(self._m.device), None
+        return actual
 
     def _one(self, text: Text) -> torch.Tensor:
         ids = self._m.ids(text)
@@ -376,9 +450,12 @@ class Frame:
     def _points(self) -> torch.Tensor:
         """The innovations at the integration points, [samples, layer, hidden], computed once per calibration."""
         n = self._settings["samples"]
-        if self._xi is None or self._xi.shape[0] != n:
-            fac = self.calibration.fac
-            self._xi = innovations(fac, points(fac, n), self._m.device)
+        fac = self.calibration.fac
+        key = (_tensor_key(fac), n, self._m.device, torch.get_float32_matmul_precision())
+        if self._xi is None or self._xi_key != key:
+            with torch.autocast(self._m.device.type, enabled=False):
+                self._xi = innovations(fac, points(fac, n), self._m.device)
+            self._xi_key = key
         return self._xi
 
     def _head_mean(self) -> torch.Tensor:
@@ -412,22 +489,54 @@ def _stamp(m: Model) -> tuple:
     hf = m.hf if hasattr(m, "hf") else None
     params = list(hf.parameters()) if isinstance(hf, torch.nn.Module) else []
     out = [m.lm_head.weight] + [p for p in getattr(m.final_norm, "parameters", lambda: [])()]
-    return key(params), key(out), m.device
+    return key(params), (key(out), _norm_key(m.final_norm), m.output_scale), m.device
 
 
-FINGERPRINT_SAMPLES = 4096  # evenly spaced values of each parameter that the fingerprint hashes
+def _calibration_stamp(cal):
+    return None if cal is None else (id(cal), tuple(_tensor_key(getattr(cal, k)) for k in cal.FIELDS))
+
+
+def _fit_keys(m, batches):
+    """Hash the corpus and group weights by the first mixer they can affect."""
+    names = dict(m.hf.named_modules())
+    stack = next((name + "." for name, module in names.items() if module is m.layers), None)
+    common = hashlib.sha256(m.hf.config.to_json_string(use_diff=False).encode())
+    method = ("ridge-scatter", torch.get_num_threads()) if _single_pass(m, batches) else "bucket-sums"
+    common.update(repr((Calibration.FORMAT, method, m.device.type, getattr(m.hf.config, "_attn_implementation", None),
+                        torch.get_float32_matmul_precision(), torch.are_deterministic_algorithms_enabled())).encode())
+    for name, module in names.items():
+        common.update(repr((name, type(module).__module__, type(module).__qualname__, module.extra_repr())).encode())
+    prefixes = [common.digest()]
+    for b in batches:
+        common.update(repr(tuple(b.shape)).encode())
+        common.update(b.detach().cpu().long().contiguous().numpy())
+        prefixes.append(common.digest())
+    groups = [hashlib.sha256() for _ in range(m.n_layers + 1)]
+    digests = {}
+    for name, value in (*m.hf.named_parameters(remove_duplicate=False), *m.hf.named_buffers(remove_duplicate=False)):
+        first = 0
+        if stack and name.startswith(stack):
+            index, _, path = name[len(stack):].partition(".")
+            first = int(index)
+            layer = m.layers[first]
+            if (path.startswith("mlp.") and type(layer).__module__.startswith("transformers.models.")
+                    and type(layer).__name__ in ("LlamaDecoderLayer", "Qwen3DecoderLayer", "SmolLM3DecoderLayer")):
+                first += 1
+        if id(value) not in digests:
+            h = hashlib.sha256()
+            rows = value.detach().reshape(1) if value.ndim == 0 else value.detach()
+            chunk_size = max(1, (1 << 20) // max(1, math.prod(rows.shape[1:])))
+            for chunk in rows.split(chunk_size):
+                h.update(chunk.contiguous().reshape(-1).view(torch.uint8).cpu().numpy())
+            digests[id(value)] = h.digest()
+        groups[first].update(f"{name}|{tuple(value.shape)}|{value.dtype}|".encode())
+        groups[first].update(digests[id(value)])
+    return (tuple(prefixes), *(g.digest() for g in groups))
+
+
+def _fingerprint(keys):
+    return hashlib.sha256(keys[0][-1] + b"".join(keys[1:])).hexdigest()[:32]
 
 
 def fingerprint(m: Model, batches: list[torch.Tensor]) -> str:
-    """Hash model configuration, sampled parameter bytes and calibration tokens."""
-    h = hashlib.sha256(f"lexframe-{Calibration.FORMAT}".encode())
-    h.update(m.hf.config.to_json_string(use_diff=False).encode())
-    with torch.no_grad():
-        for name, p in m.hf.named_parameters():
-            flat = p.detach().reshape(-1)
-            sample = flat[:: max(1, flat.numel() // FINGERPRINT_SAMPLES)][:FINGERPRINT_SAMPLES]
-            h.update(f"{name}|{tuple(p.shape)}|{p.dtype}|".encode())
-            h.update(sample.float().cpu().numpy().tobytes())
-    for b in batches:
-        h.update(b.cpu().long().numpy().tobytes())
-    return h.hexdigest()[:32]
+    return _fingerprint(_fit_keys(m, batches))

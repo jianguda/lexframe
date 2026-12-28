@@ -7,7 +7,7 @@ import math
 import torch
 from transformers import DynamicCache
 
-from ._model import Model, _tree, block, eager, innorm, logits, own_attention
+from ._model import Model, _Captured, _tree, block, cacheable, eager, innorm, logits, own_attention
 
 
 def _window(m, k):
@@ -89,18 +89,25 @@ def attend(m, k, uq, R=None):
 
 def _project_key_values(attention, normalized, positions):
     implementation = type(attention)
+    family = (implementation.__module__, implementation.__name__)
+    if family == ("transformers.models.qwen3_5.modeling_qwen3_5", "Qwen3_5Attention") and cacheable(attention):
+        class PrefixCache(DynamicCache):
+            def update(self, keys, values, *args, **kwargs):
+                self.pair = super().update(keys, values, *args, **kwargs)
+                raise _Captured
+
+        cache = PrefixCache()
+        try:
+            attention(hidden_states=normalized, position_embeddings=positions, attention_mask=None, past_key_values=cache)
+        except _Captured:
+            return cache.pair
+        return None
     native = {
         ("transformers.models.llama.modeling_llama", "LlamaAttention"),
         ("transformers.models.qwen3.modeling_qwen3", "Qwen3Attention"),
         ("transformers.models.smollm3.modeling_smollm3", "SmolLM3Attention"),
     }
-    if (implementation.__module__, implementation.__name__) not in native:
-        return None
-    hooks = torch.nn.modules.module
-    if hooks._global_forward_pre_hooks or hooks._global_forward_hooks or any(
-        module._forward_pre_hooks or module._forward_hooks or "forward" in vars(module)
-        for module in attention.modules()
-    ):
+    if family not in native or not cacheable(attention):
         return None
     shape = (*normalized.shape[:-1], -1, attention.head_dim)
     key = attention.k_proj(normalized).view(shape)
@@ -119,6 +126,11 @@ class Prefix:
 
     def __init__(self, m: Model, xs):
         self.m, self.xs, self.kv, self.inputs = m, xs, {}, {}
+
+    def large_replay(self, layer, positions):
+        length = max(positions) + 1 if positions is not None else self.xs[layer].shape[1]
+        blocks = sum(self.m.recurrent(k) for k in range(layer, self.m.n_layers))
+        return length * self.m.hidden_dim * blocks > PREFIX_FLOATS
 
     @torch.no_grad()
     def normalized(self, k: int):
@@ -143,7 +155,7 @@ class Prefix:
         return self.kv[k]
 
 
-def _replay_prefix(m, k, uq, reference, P=None):
+def _replay_prefix(m, k, uq, reference, P=None, *, checkpoint=False):
     """Read each perturbed position in its original causal context."""
     A, n, d = uq.shape
     B, T, _ = reference.shape
@@ -162,7 +174,14 @@ def _replay_prefix(m, k, uq, reference, P=None):
             p = pt[j % n]
             h = reference[(j // n) % B, :T].to(uq.dtype)
             h = h.scatter(1, p[:, None, None].expand(-1, 1, d), flat[j, None])
-            y = _recurrent(m, k, h) if recurrent else _attention(m, k, h, pe, am)[0]
+            if checkpoint and h.requires_grad and torch.is_grad_enabled():
+                from torch.utils.checkpoint import checkpoint as recompute
+                def replay(value):
+                    with eager(m):
+                        return _recurrent(m, k, value)
+                y = recompute(replay, h, use_reentrant=False)
+            else:
+                y = _recurrent(m, k, h) if recurrent else _attention(m, k, h, pe, am)[0]
             out.append(y[torch.arange(len(j), device=uq.device), p])
     return torch.cat(out).view(A, n, d)
 
@@ -171,7 +190,8 @@ def attend_prefix(m, k, uq, pre: Prefix, P=None):
     """Read selected positions with fixed prefix context."""
     at = own_attention(m, k)
     if m.recurrent(k) or m.cache_names[k] is None or getattr(at, "layer_idx", None) is None:
-        return _replay_prefix(m, k, uq, pre.normalized(k), P)
+        bounded = uq.requires_grad and m.recurrent(k) and pre.large_replay(0, P) and cacheable(at)
+        return _replay_prefix(m, k, uq, pre.normalized(k), P, checkpoint=bounded)
     A, n, _ = uq.shape
     K, V = pre(k)
     B, T = K.shape[0], pre.xs[k].shape[1]
@@ -258,7 +278,7 @@ SEED = 0  # of the integration points
 def points(fac: torch.Tensor, M: int) -> torch.Tensor:
     """Generate normal integration points using scrambled Sobol, with random overflow coordinates."""
     L, d, _ = fac.shape
-    lam = torch.stack([(fac[l].float() ** 2).sum(0).cpu() for l in range(L)]).reshape(-1)
+    lam = torch.stack([(fac[l].float() ** 2).sum(0) for l in range(L)]).reshape(-1).cpu()
     order = torch.argsort(lam, descending=True)
     D = min(SOBOL, lam.numel())
     u = torch.quasirandom.SobolEngine(D, scramble=True, seed=SEED).draw(M).clamp(1e-7, 1 - 1e-7)
@@ -275,16 +295,20 @@ def innovations(fac: torch.Tensor, xi: torch.Tensor, device) -> torch.Tensor:
 SLAB = 1 << 26  # floats of one slice of the softmax over the vocabulary
 
 
-def expected_write(m, cal, l, rb, rm, first, some, eps):
+def expected_write(m, cal, l, bins, first, some, eps):
     """Return the calibrated attention write, or exact self-attention at position zero."""
     dev = m.device
-    rows = rb.shape[0]
-    add = cal.off[l].to(dev)[rb] + eps[:, l][rm]
+    add = (cal.off[l].to(dev)[bins, None] + eps[:, l]).flatten(0, 1)
+    rows = len(add)
     typ = cal.typical(l)
 
     def fn(u, s):
+        a = typ(u, s).float()
+        # each starting layer uses the same position and sample order
+        if not some and s % rows == 0 and len(u) % rows == 0:
+            return (a.view(-1, *add.shape) + add).view_as(a).to(u.dtype)
         r = torch.arange(s, s + u.shape[0], device=dev) % rows
-        a = typ(u, s).float() + add[r]
+        a = a + add[r]
         if some:
             own = first[r]
             if bool(own.any()):
@@ -293,6 +317,22 @@ def expected_write(m, cal, l, rb, rm, first, some, eps):
         return a.to(u.dtype)
 
     return fn
+
+
+def _logmean(z, samples):
+    """Log of the mean probability, consuming the score buffer during inference."""
+    if samples == 1:
+        return torch.log_softmax(z, -1)
+    shape = (-1, samples, z.shape[-1])
+    if (torch.is_grad_enabled() or torch.is_autocast_enabled(z.device.type)
+            or torch.autograd.forward_ad.unpack_dual(z).tangent is not None):
+        return torch.logsumexp(torch.log_softmax(z, -1).view(shape), 1) - math.log(samples)
+    # reuse the scores for both normalization and the shifted exponential
+    torch.log_softmax(z, -1, out=z)
+    z = z.view(shape)
+    peak = z.amax(1, keepdim=True)
+    peak.masked_fill_(peak.isinf(), 0)
+    return z.sub_(peak).exp_().sum(1).log_().add_(peak[:, 0]).sub_(math.log(samples))
 
 
 def read_expected(m: Model, cal, X: dict, t: torch.Tensor, eps: torch.Tensor, tokens: torch.Tensor | None = None):
@@ -304,10 +344,8 @@ def read_expected(m: Model, cal, X: dict, t: torch.Tensor, eps: torch.Tensor, to
     only_first = some and bool(first.all())
     M, N = (1 if only_first else eps.shape[0]), t.shape[0]
     ks = sorted(X)
-    rows = N * M
     if not only_first:
-        rb = buckets(t).repeat_interleave(M)
-        rm = torch.arange(M, device=dev).repeat(N)
+        bins = buckets(t)
         first = first.repeat_interleave(M)
     H = None
     for l in range(ks[0], L):
@@ -317,19 +355,16 @@ def read_expected(m: Model, cal, X: dict, t: torch.Tensor, eps: torch.Tensor, to
         if only_first:
             H = block(m, l, H, lambda u, _: attend(m, l, u[:, None])[:, 0])
         else:
-            H = block(m, l, H, expected_write(m, cal, l, rb, rm, first, some, eps))
-    out = {}
-    V = m.lm_head.weight.shape[0]
-    step = max(1, SLAB // (M * V))  # states per slice of the softmax
-    for g, k in enumerate(ks):
-        Hg = H[g * rows : (g + 1) * rows]
-        parts = []
-        for s in range(0, N, step):
-            z = torch.log_softmax(logits(m, Hg[s * M : (s + step) * M]), -1).view(-1, M, V)
-            lr = torch.logsumexp(z, 1) - math.log(M)
-            parts.append(lr if tokens is None else lr[:, tokens] - lr.mean(-1, keepdim=True))
-        out[k] = torch.cat(parts)
-    return out
+            H = block(m, l, H, expected_write(m, cal, l, bins, first, some, eps))
+    # share each head projection across layers without splitting a state's paths
+    width = m.lm_head.weight.shape[0]
+    step = max(1, SLAB // (M * width)) * M
+    parts = []
+    for h in H.split(step):
+        lr = _logmean(logits(m, h), M)
+        parts.append(lr if tokens is None else lr[:, tokens] - lr.mean(-1, keepdim=True))
+    readings = parts[0] if len(parts) == 1 else torch.cat(parts)
+    return dict(zip(ks, readings.split(N), strict=True))
 
 
 def geometric_logits(m: Model, cal, states, positions, eps, labels=None):
